@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -18,7 +19,7 @@ struct Shape {
     Kick kicks[3][6];
 };
 struct Piece {
-    int spawn, rotations;
+    int spawn, rotations, orientations;
     Shape shape[4];
 };
 struct State {
@@ -52,6 +53,14 @@ struct Rules {
                         s.kicks[d][k].dy = *data++;
                     }
             }
+            // Translated duplicates (I, S, Z) have identical lock effects,
+            // but distinct SRS edges. Only deduplicate the visit, never the
+            // ability to move or kick from the other orientation.
+            const Shape &a = p.shape[0], &b = p.shape[2];
+            p.orientations = p.rotations ? 2 : 1;
+            for (int i = 0; i <= a.bottom - a.top; ++i)
+                if (a.masks[2 - a.left][a.top + i] != b.masks[2 - b.left][b.top + i])
+                    p.orientations = 4;
         }
     }
 };
@@ -66,10 +75,33 @@ inline bool fits(const State &s, const Shape &shape, int x, int y) {
     return true;
 }
 
-// Arrival class has no bearing on cheese cost or movement. Expand a state
-// once even if several distinct kicks can get there.
+// On a staircase with no overhangs every rest is a straight drop. The
+// first cheese row is a floor except for one cell. If its hole is covered
+// it is isolated and cannot contain a connected tetromino.
+bool straight_only(const State &s) {
+    int base = H - s.cheese;
+    for (int i = s.top; i + 1 < base; ++i)
+        if (s.board[i] & ~s.board[i + 1]) return false;
+    return s.cheese < 2 || s.board[base] != s.board[base + 1];
+}
+
+int landing(const State &s, const Shape &shape, int x, int y) {
+    y = std::max(y, s.top - shape.bottom - 1);
+    while (fits(s, shape, x, y + 1)) ++y;
+    return y;
+}
+
 template<class Visit>
-void rests(const State &s, const Piece &p, int spawn, Visit visit) {
+void rests(const State &s, const Piece &p, int spawn, bool straight, Visit visit) {
+    const bool open = spawn + 3 < s.top;
+    if (open && straight) {
+        for (int r = 0; r < p.orientations; ++r) {
+            const Shape &shape = p.shape[r];
+            for (int x = -shape.left; x + shape.right < W; ++x)
+                visit(shape, x, landing(s, shape, x, spawn));
+        }
+        return;
+    }
     if (!fits(s, p.shape[0], p.spawn, spawn)) return;
     uint64_t seen[4][W + 2]{};
     Pose queue[4 * (W + 2) * (H + 2)];
@@ -82,14 +114,28 @@ void rests(const State &s, const Piece &p, int spawn, Visit visit) {
             queue[end++] = {r, x, y};
         }
     };
-    push(0, p.spawn, spawn);
+    if (open) {
+        // The entire entry band is empty. Every rotation and legal x can
+        // be reached there without kicks. Start BFS at the sonic drops.
+        for (int r = 0; r < (p.rotations ? 4 : 1); ++r) {
+            const Shape &shape = p.shape[r];
+            for (int x = -shape.left; x + shape.right < W; ++x)
+                push(r, x, landing(s, shape, x, spawn));
+        }
+    } else push(0, p.spawn, spawn);
+    uint64_t locked[2][W]{};
     for (int head = 0; head < end; ++head) {
         auto [r, x, y] = queue[head];
         const Shape &shape = p.shape[r];
-        int gy = std::max(y, s.top - shape.bottom - 1);
-        while (fits(s, shape, x, gy + 1)) ++gy;
-        if (y == gy) visit(shape, x, y);
-        else push(r, x, gy);
+        int gy = landing(s, shape, x, y);
+        if (y != gy) push(r, x, gy);
+        else if (p.orientations == 4) visit(shape, x, y);
+        else {
+            uint64_t bit = uint64_t(1) << (y + shape.top);
+            auto &used = locked[r & 1][x + shape.left];
+            if (!(used & bit)) visit(shape, x, y);
+            used |= bit;
+        }
         for (int nx : {x - 1, x + 1})
             if (fits(s, shape, nx, y)) push(r, nx, y);
         constexpr int turns[] = {1, 3, 2};
@@ -118,8 +164,26 @@ struct Search {
     std::vector<State> candidates, beam;
     int win = -1;
     float *root_costs;
+    int clean_suffix = H;
+    float cutoff = std::numeric_limits<float>::infinity();
+    bool finish_only = false;
+
+    static bool order(const State &a, const State &b) {
+        if (a.cost != b.cost) return a.cost < b.cost;
+        return a.root < b.root;
+    }
 
     void prepare(const State &s) {
+        candidates.reserve(4 * width);
+        beam.reserve(width);
+        // Once the only pending row is cheese and successive holes
+        // differ, every remaining transition costs exactly one pocket.
+        if (s.cheese) {
+            clean_suffix = H - 1;
+            while (clean_suffix > H - s.cheese &&
+                   s.board[clean_suffix] != s.board[clean_suffix - 1])
+                --clean_suffix;
+        }
         // Widening the horizon by one row prepends a new deadline.
         std::fill_n(deadline[0], full + 1, H);
         for (int n = 1; n <= s.cheese; ++n) {
@@ -133,7 +197,8 @@ struct Search {
     // all blockers down to it must be cleared first. Inside that band each
     // connected pocket starts in the widest (uppermost) row. Even in the
     // relaxed packing problem a piece cannot fill two separate pockets.
-    static int packing(const State &s) {
+    int packing(const State &s) const {
+        const int tail = std::max(clean_suffix, H - s.cheese);
         Row pending[H];
         int size = 0, cost = 0, slack = 0;
         for (int y = s.top; y < H; ++y) {
@@ -157,6 +222,7 @@ struct Search {
                 size = first;
             }
             pending[size++] = s.board[y];
+            if (y >= tail && size == 1) return cost + H - y - 1;
         }
         return cost;
     }
@@ -239,6 +305,7 @@ struct Search {
             if (win < 0) win = root;
             return;
         }
+        if (finish_only) return;
         // Unknown garbage is below all known rows. Track its displacement,
         // never sample the engine RNG or claim progress on hidden holes.
         if (refill || !cleared) s.raised = std::min(unseen, stack - s.cheese);
@@ -251,10 +318,19 @@ struct Search {
         if (parent.cursor == 0) root_costs[root] = value;
         s.cost = value + weights[8] * parent.history;
         s.history = value + 0.5f * parent.history;
+        if (s.cost > cutoff) return;
         candidates.push_back(s);
+        // Bound memory and avoid copying/sorting the whole next ply.
+        // No discarded position can re-enter the top 2*width.
+        if (candidates.size() == size_t(4 * width)) {
+            auto middle = candidates.begin() + 2 * width;
+            std::nth_element(candidates.begin(), middle, candidates.end(), order);
+            cutoff = middle->cost;
+            candidates.resize(2 * width);
+        }
     }
 
-    void expand(const State &s, bool swap) {
+    void expand(const State &s, bool swap, bool straight) {
         int idx = s.cursor;
         if (swap && !hold_enabled) return;
         int held = s.hold;
@@ -276,7 +352,7 @@ struct Search {
             }
             std::swap(active, held);
         }
-        rests(s, rules.pieces[active], rules.spawn_y + s.raised,
+        rests(s, rules.pieces[active], rules.spawn_y + s.raised, straight,
               [&](const Shape &shape, int x, int y) {
                   place(s, shape, x, y, idx, held, s.root);
               });
@@ -300,10 +376,6 @@ struct Search {
             best = std::min_element(candidates.begin(), candidates.end(), better)->root;
             if (depth == horizon && (unseen || !hold_enabled)) return best;
             // Keep the best history for each transposition, including hold.
-            auto order = [](const State &a, const State &b) {
-                if (a.cost != b.cost) return a.cost < b.cost;
-                return a.root < b.root;
-            };
             size_t limit = std::min(candidates.size(), size_t(width) * 2);
             if (limit < candidates.size())
                 std::nth_element(candidates.begin(), candidates.begin() + limit, candidates.end(), order);
@@ -327,18 +399,21 @@ struct Search {
                 }
             }
             candidates.clear();
+            cutoff = std::numeric_limits<float>::infinity();
             if (depth == horizon) {
+                finish_only = true;
                 // One last visible source can prove a finish. Otherwise
                 // keep the previous horizon's estimate, including reserve.
                 for (const auto &s : beam) {
-                    expand(s, s.cursor == count);
+                    expand(s, s.cursor == count, straight_only(s));
                     if (win >= 0) return win;
                 }
                 return best;
             }
             for (const auto &s : beam) {
-                expand(s, false);
-                expand(s, true);
+                bool straight = straight_only(s);
+                expand(s, false, straight);
+                expand(s, true, straight);
                 if (win >= 0) return win;
             }
         }
