@@ -302,7 +302,7 @@ def test_cold_clear_plan_steps_are_free_lookahead():
         be.close()
 
 
-NATIVE_BACKENDS = ["misamino", "fusion", "cold-clear", "zetris", "blockfish"]
+NATIVE_BACKENDS = ["misamino", "fusion", "cold-clear", "zetris", "blockfish", "bore"]
 
 
 def _native_available(name: str) -> bool:

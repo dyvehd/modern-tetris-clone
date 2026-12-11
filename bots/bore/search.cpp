@@ -1,0 +1,365 @@
+// Search only. Python supplies the rules, reachable root moves and public board.
+// Y increases downward; the known part of the board stays bottom-aligned.
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace {
+constexpr int W = 10, H = 40, full = (1 << W) - 1, empty = -1;
+using Row = uint16_t;
+using Grid = std::array<Row, H>;
+
+struct Pose { int r, x, y; };
+struct Kick { int dx, dy; };
+struct Shape {
+    int top = 4, bottom = -1, left = 4, right = -1;
+    Row masks[W + 2][4]{};  // box x from -2 to 9
+    Kick kicks[3][6];
+};
+struct Piece {
+    int spawn, rotations;
+    Shape shape[4];
+};
+struct State {
+    Grid board;
+    int top, cheese, raised, cursor, hold, root;
+    float cost, history;
+};
+
+// Kick lists are in CW, CCW, half-turn order; O has no rotation edges.
+struct Rules {
+    int spawn_y;
+    Piece pieces[7];
+    explicit Rules(const int8_t *data) {
+        spawn_y = *data++;
+        for (Piece &p : pieces) {
+            p.spawn = *data++;
+            p.rotations = *data++;
+            for (Shape &s : p.shape) {
+                for (int i = 0; i < 4; ++i) {
+                    int dx = *data++, dy = *data++;
+                    s.top = std::min(s.top, dy);
+                    s.bottom = std::max(s.bottom, dy);
+                    s.left = std::min(s.left, dx);
+                    s.right = std::max(s.right, dx);
+                    for (int x = std::max(-2, -dx); x + dx < W; ++x)
+                        s.masks[x + 2][dy] |= 1 << (x + dx);
+                }
+                for (int d = 0; d < p.rotations; ++d)
+                    for (int k = 0; k < (d == 2 ? 6 : 5); ++k) {
+                        s.kicks[d][k].dx = *data++;
+                        s.kicks[d][k].dy = *data++;
+                    }
+            }
+        }
+    }
+};
+
+inline bool fits(const State &s, const Shape &shape, int x, int y) {
+    if (x + shape.left < 0 || x + shape.right >= W ||
+        y + shape.top < s.raised || y + shape.bottom >= H) return false;
+    if (y + shape.bottom < s.top) return true;
+    const Row *mask = shape.masks[x + 2];
+    for (int i = shape.top; i <= shape.bottom; ++i)
+        if (s.board[y + i] & mask[i]) return false;
+    return true;
+}
+
+// Arrival class has no bearing on cheese cost or movement. Expand a state
+// once even if several distinct kicks can get there.
+template<class Visit>
+void rests(const State &s, const Piece &p, int spawn, Visit visit) {
+    if (!fits(s, p.shape[0], p.spawn, spawn)) return;
+    uint64_t seen[4][W + 2]{};
+    Pose queue[4 * (W + 2) * (H + 2)];
+    int end = 0;
+    auto push = [&](int r, int x, int y) {
+        auto &bits = seen[r][x + 2];
+        uint64_t bit = uint64_t(1) << (y + 2);
+        if (!(bits & bit)) {
+            bits |= bit;
+            queue[end++] = {r, x, y};
+        }
+    };
+    push(0, p.spawn, spawn);
+    for (int head = 0; head < end; ++head) {
+        auto [r, x, y] = queue[head];
+        const Shape &shape = p.shape[r];
+        int gy = std::max(y, s.top - shape.bottom - 1);
+        while (fits(s, shape, x, gy + 1)) ++gy;
+        if (y == gy) visit(shape, x, y);
+        else push(r, x, gy);
+        for (int nx : {x - 1, x + 1})
+            if (fits(s, shape, nx, y)) push(r, nx, y);
+        constexpr int turns[] = {1, 3, 2};
+        for (int d = 0; d < p.rotations; ++d) {
+            int nr = (r + turns[d]) % 4;
+            for (int k = 0; k < (d == 2 ? 6 : 5); ++k) {
+                auto [dx, dy] = shape.kicks[d][k];
+                if (fits(s, p.shape[nr], x + dx, y + dy)) {
+                    push(nr, x + dx, y + dy);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+struct Search {
+    Rules rules;
+    const int8_t *queue;
+    int count, unseen, stack, width;
+    bool refill, hold_enabled;
+    // For a player row, when is its first conflict with a known dig column?
+    // Index by number of visible cheese rows left and the row's ten bits.
+    uint8_t deadline[H + 1][full + 1];
+    const float *weights;
+    std::vector<State> candidates, beam;
+    int win = -1;
+    float *root_costs;
+
+    void prepare(const State &s) {
+        // Widening the horizon by one row prepends a new deadline.
+        std::fill_n(deadline[0], full + 1, H);
+        for (int n = 1; n <= s.cheese; ++n) {
+            int hole = full ^ s.board[H - n];
+            for (int m = 0; m <= full; ++m)
+                deadline[n][m] = (hole & m) ? 0 : std::min(H, 1 + deadline[n-1][m]);
+        }
+    }
+
+    // Keep a stack of rows with nested gaps. When a new gap is covered,
+    // all blockers down to it must be cleared first. Inside that band each
+    // connected pocket starts in the widest (uppermost) row. Even in the
+    // relaxed packing problem a piece cannot fill two separate pockets.
+    static int packing(const State &s) {
+        Row pending[H];
+        int size = 0, cost = 0, slack = 0;
+        for (int y = s.top; y < H; ++y) {
+            int gaps = full ^ s.board[y];
+            int first = size;
+            while (first && (pending[first - 1] & gaps)) --first;
+            if (first < size) {
+                int needed = 0;
+                int space = full ^ pending[first];
+                while (space) {
+                    int low = space & -space;
+                    int run = space & ~(space + low);
+                    int area = 0;
+                    for (int i = first; i < size; ++i)
+                        area += __builtin_popcount(run & ~pending[i]);
+                    needed += (area + 3) / 4;
+                    space ^= run;
+                }
+                cost += std::max(1, needed - slack);
+                ++slack;
+                size = first;
+            }
+            pending[size++] = s.board[y];
+        }
+        return cost;
+    }
+
+    float evaluate(const State &s) const {
+        // Clearing one garbage hole leaves up to three cells to pay for
+        // player rows. A row covering hole k must be dealt with before that
+        // dig. Estimate how many filler cells cannot be paid for in time.
+        int due[H + 1]{};
+        int gaps = 0, buried = 0, jagged = 0, wells = 0, shaft = 0;
+        int last = s.cheese ? full ^ s.board[H - s.cheese] : 0;
+        int fragments = 0;
+        int base = H - s.cheese;
+        for (int y = base - 1; y >= s.top; --y) {
+            int row = s.board[y];
+            int when = deadline[s.cheese][row];
+            int under = row & gaps;
+            if (under) {
+                buried += __builtin_popcount(under);
+                when = 0;
+            }
+            // Staggered wells and separated gaps cannot share an arbitrary
+            // tetromino. Count isolated runs, not just empty area.
+            int space = row ^ full;
+            int runs = __builtin_popcount(space & ~(space << 1));
+            int cells = __builtin_popcount(space);
+            int pieces = std::max(runs, (cells + 3) / 4);
+            due[when] += cells;
+            if (when < H) fragments += std::max(0, 4 * pieces - cells);
+            gaps |= full ^ row;
+            int narrow = ((row << 1) | 1) & ((row >> 1) | 512) & ~row;
+            wells += __builtin_popcount(narrow & last & shaft);
+            shaft = last;
+            last = narrow;
+            jagged += __builtin_popcount((row ^ (row >> 1)) & 511);
+        }
+        int required = 0, debt = 0;
+        for (int k = 0; k < s.cheese; ++k) {
+            required += due[k];
+            debt = std::max(debt, required - 3 * k);
+        }
+        // As the goal approaches, harmless leftover material is cheap.
+        float runway = std::min(1.f, (s.cheese + unseen) / 7.f);
+        int height = base - s.top;
+        // The unplayed piece is still available after the preview runs
+        // out. I can service deep shafts; O cannot dig a single-cell hole.
+        constexpr float reserve[] = {1.f, .4f, .4f, -.5f, 0.f, .25f, 0.f};
+        float option = s.hold == empty ? 0.f : reserve[s.hold];
+        return weights[9] * packing(s) + weights[0] * s.cheese + weights[1] * debt + weights[2] * buried
+             + weights[3] * height * runway + weights[4] * jagged * runway
+             + weights[5] * wells + weights[6] * fragments - weights[10] * option
+             + weights[7] * std::max(0, height + s.cheese + s.raised - 16);
+    }
+
+    void place(const State &parent, const Shape &shape, int x, int y,
+               int cursor, int hold, int root) {
+        if (y + shape.bottom < 20 + parent.raised) return; // lock-out
+        State s = parent;
+        s.hold = hold;
+        s.cursor = cursor;
+        s.root = root;
+        int top = std::min(parent.top, y + shape.top);
+        int cleared = 0;
+        const Row *mask = shape.masks[x + 2];
+        for (int i = shape.bottom; i >= shape.top; --i) {
+            int row = parent.board[y + i] | mask[i];
+            if (row == full) {
+                ++cleared;
+                if (y + i >= H - parent.cheese) --s.cheese;
+            } else s.board[y + i + cleared] = row;
+        }
+        if (cleared) {
+            for (int i = y + shape.top - 1; i >= top; --i)
+                s.board[i + cleared] = parent.board[i];
+            std::fill_n(s.board.data() + top, cleared, 0);
+        }
+        s.top = top + cleared;
+        if (!s.cheese && !unseen) {
+            if (parent.cursor == 0) root_costs[root] = 0;
+            if (win < 0) win = root;
+            return;
+        }
+        // Unknown garbage is below all known rows. Track its displacement,
+        // never sample the engine RNG or claim progress on hidden holes.
+        if (refill || !cleared) s.raised = std::min(unseen, stack - s.cheese);
+        if (s.top < s.raised) return;
+        if (cursor < count) {
+            const Piece &next = rules.pieces[queue[cursor]];
+            if (!fits(s, next.shape[0], next.spawn, rules.spawn_y + s.raised)) return;
+        }
+        float value = evaluate(s);
+        if (parent.cursor == 0) root_costs[root] = value;
+        s.cost = value + weights[8] * parent.history;
+        s.history = value + 0.5f * parent.history;
+        candidates.push_back(s);
+    }
+
+    void expand(const State &s, bool swap) {
+        int idx = s.cursor;
+        if (swap && !hold_enabled) return;
+        int held = s.hold;
+        int active;
+        if (idx == count) {
+            // We can always swap an unknown spawn for a known reserve
+            // below the skyline. No identity is assumed for that spawn.
+            if (!swap || held == empty || s.top < rules.spawn_y + s.raised + 2) return;
+            active = held;
+            held = empty;
+        } else {
+            active = queue[idx++];
+        }
+        if (swap && held != empty && active == held) return;
+        if (swap && s.cursor < count) {
+            if (held == empty) {
+                if (idx == count) return;
+                held = queue[idx++];
+            }
+            std::swap(active, held);
+        }
+        rests(s, rules.pieces[active], rules.spawn_y + s.raised,
+              [&](const Shape &shape, int x, int y) {
+                  place(s, shape, x, y, idx, held, s.root);
+              });
+    }
+
+    int run(State &start, const int8_t *moves, int n_moves) {
+        prepare(start);
+        for (int m = 0; m < n_moves; ++m, moves += 4) {
+            int swap = moves[0], r = moves[1], x = moves[2], y = moves[3];
+            root_costs[m] = 1000.f; // immediate top-out unless place succeeds
+            int p = swap ? (start.hold == empty ? queue[1] : start.hold) : queue[0];
+            place(start, rules.pieces[p].shape[r], x, y, 1 + (swap && start.hold == empty),
+                  swap ? queue[0] : start.hold, m);
+        }
+        const int horizon = std::max(1, count - (start.hold == empty && hold_enabled));
+        auto better = [](const State &a, const State &b) { return a.cost < b.cost; };
+        int best = -1;
+        for (int depth = 1; ; ++depth) {
+            if (win >= 0) return win; // first winning ply minimizes pieces
+            if (candidates.empty()) return best;
+            best = std::min_element(candidates.begin(), candidates.end(), better)->root;
+            if (depth == horizon && (unseen || !hold_enabled)) return best;
+            // Keep the best history for each transposition, including hold.
+            auto order = [](const State &a, const State &b) {
+                if (a.cost != b.cost) return a.cost < b.cost;
+                return a.root < b.root;
+            };
+            size_t limit = std::min(candidates.size(), size_t(width) * 2);
+            if (limit < candidates.size())
+                std::nth_element(candidates.begin(), candidates.begin() + limit, candidates.end(), order);
+            std::sort(candidates.begin(), candidates.begin() + limit, order);
+            beam.clear();
+            std::vector<int> slots(4 * width, -1);
+            for (size_t i = 0; i < limit && int(beam.size()) < width; ++i) {
+                const State &s = candidates[i];
+                uint32_t h = (s.hold + 1) * 31 + s.cursor;
+                for (int j = s.top; j < H - s.cheese; ++j) h = h * 16777619u ^ s.board[j];
+                size_t pos = h % slots.size();
+                while (slots[pos] >= 0) {
+                    const auto &b = beam[slots[pos]];
+                    if (s.hold == b.hold && s.cursor == b.cursor && s.cheese == b.cheese &&
+                        s.raised == b.raised && s.board == b.board) break;
+                    pos = (pos + 1) % slots.size();
+                }
+                if (slots[pos] < 0) {
+                    slots[pos] = int(beam.size());
+                    beam.push_back(s);
+                }
+            }
+            candidates.clear();
+            if (depth == horizon) {
+                // One last visible source can prove a finish. Otherwise
+                // keep the previous horizon's estimate, including reserve.
+                for (const auto &s : beam) {
+                    expand(s, s.cursor == count);
+                    if (win >= 0) return win;
+                }
+                return best;
+            }
+            for (const auto &s : beam) {
+                expand(s, false);
+                expand(s, true);
+                if (win >= 0) return win;
+            }
+        }
+    }
+};
+} // namespace
+
+extern "C" int bore_decide(const int8_t *rules, const Row *rows, const int8_t *queue,
+                           int count, int hold, int hold_enabled, int cheese, int remaining,
+                           int stack, int refill, const int8_t *moves, int n_moves,
+                           int width, const float *weights, float *root_costs) {
+    try {
+        Search search{Rules(rules), queue, count, remaining - cheese, stack, width,
+                      bool(refill), bool(hold_enabled), {}, weights, {}, {}, -1, root_costs};
+        State start{};
+        std::copy_n(rows, H, start.board.begin());
+        while (start.top < H && !rows[start.top]) ++start.top;
+        start.hold = hold;
+        start.cheese = cheese;
+        return search.run(start, moves, n_moves);
+    } catch (const std::bad_alloc &) {
+        return -2;
+    }
+}

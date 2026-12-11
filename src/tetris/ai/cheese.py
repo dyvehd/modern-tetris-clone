@@ -120,6 +120,8 @@ class Obs:
     pieces_placed: int
     allow_180: bool
     stack: int = 9  # the env's cheese_rows cap (Jstris: 9)
+    hold_enabled: bool = True
+    refill_on_clear: bool = False
 
     def placements(self) -> list[Placement]:
         """Every reachable resting placement of the active piece."""
@@ -178,6 +180,8 @@ def _observe(game: Game, env: CheeseEnv) -> Obs:
         pieces_placed=game.pieces_placed,
         allow_180=env.allow_180,
         stack=env.stack,
+        hold_enabled=env.hold_enabled,
+        refill_on_clear=env.refill_on_clear,
     )
 
 

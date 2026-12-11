@@ -16,6 +16,7 @@ unusable (never silently replayed by foreign inputs).
 Backends (all optional at runtime — a missing library just drops out of
 the model picker):
 
+- ``bore`` — local native cheese search using only the visible queue.
 - ``cheese-beam`` — this repo's corrected beam search
   (``tetris.ai.search.BeamAgent``, beam20x4) with the downstack eval. The
   cheese specialist: digs L10 in ~24 pieces, ~250 ms/decision in pure
@@ -943,10 +944,46 @@ class BlockfishBackend(Backend):
         return advice
 
 
+class BoreBackend(Backend):
+    """Use deep search for the recommendation and root costs for annotations."""
+
+    name = "bore"
+
+    def __init__(self):
+        from ..ai.bore import BoreAgent
+
+        self._agent = BoreAgent()
+
+    def think(self, game: Game) -> BotAdvice | None:
+        from time import perf_counter
+        from ..ai.cheese import CheeseEnv, _observe
+
+        cfg = game.cfg
+        if game.active is None or game.over or not cfg.cheese_rows or cfg.goal_lines is None:
+            return None
+        env = CheeseEnv(
+            level=cfg.goal_lines,
+            stack=cfg.cheese_rows,
+            hold_enabled=cfg.hold_enabled,
+            refill_on_clear=cfg.cheese_refill_on_clear,
+        )
+        start = perf_counter()
+        decision, moves, costs = self._agent.analyze(_observe(game, env))
+        elapsed = (perf_counter() - start) * 1000
+        candidates = [
+            BotCandidate(p.piece, hold, p.cells, -cost)
+            for (p, hold), cost in zip(moves, costs)
+        ]
+        candidates.sort(key=lambda c: -c.score)
+        p = decision.placement
+        return pin_best(BotAdvice(p.piece, decision.hold, p.cells, tuple(candidates), elapsed))
+
+
 # --- registry ------------------------------------------------------------------
 
 _BACKENDS: dict[str, type[Backend]] = {
     "cheese-beam": NativeBeamBackend,
+    "bore": BoreBackend,
     "misamino": MisaMinoBackend,
     "zetris": lambda: MisaMinoBackend(style="zetris"),
     "cold-clear": ColdClearBackend,

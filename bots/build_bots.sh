@@ -18,6 +18,10 @@ mkdir -p "$build"
 
 CARGO=${CARGO:-$HOME/.rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/cargo}
 
+# --- Bore: standalone cheese search, no upstream dependencies --------------
+g++ -std=c++17 -O3 -march=native -fPIC -shared -Wall -Wextra \
+    "$here/bore/search.cpp" -o "$build/libbore.so"
+
 # --- MisaMino: portable core + Linux bridge --------------------------------
 mm=$root/bots/misamino
 src=$root/tmp/MisaMino/dllai

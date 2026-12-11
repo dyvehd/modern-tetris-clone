@@ -95,7 +95,8 @@ placement protocol every learner uses).
   current one. A dotted shadow means "hold first".
 - **Model picker** — F6 cycles the backend: `cheese-beam` (this repo's
   corrected beam20x4, the cheese specialist — pure Python, always
-  available), `fusion` (MochBot, heuristic beam, no model file),
+  available), `bore` (CPU cheese search, build below),
+  `fusion` (MochBot, heuristic beam, no model file),
   `cold-clear` (MinusKelvin's Cold Clear), `misamino` (the classic
   MisaMino core), `zetris` (MisaMino configured with Zetris's stock
   style — the real Zetris core is a Windows C++/CLI DLL, so this is the
@@ -336,6 +337,32 @@ classification and spin-in reachability.
 built and measured on — **the position-prediction / navigation decoupling
 made literal**: an agent predicts *placements* (where the current — or held —
 piece should lock); the harness navigates (movegen + pathfinder → inputs).
+
+### Bore: CPU cheese search
+
+Build the standalone bot on Linux, then choose **bore** with F6 in the
+100L Cheese Trainer. No GPU, checkpoints, or external bot sources required:
+
+```sh
+mkdir -p bots/build
+g++ -std=c++17 -O3 -march=native -fPIC -shared bots/bore/search.cpp -o bots/build/libbore.so
+```
+
+`tetris.ai.bore.BoreAgent` searches up to five previews plus the active
+and held pieces. It estimates how soon each player row must clear to
+expose upcoming holes, and how many pieces are needed to fill separated
+gaps. It tracks the height of future refills without guessing their hole
+columns or crediting unseen digs. The trainer recommends the beam's move
+and ranks alternatives by their one-placement costs.
+
+With the Blockfish shim also built, `python examples/bore_match.py
+--workers 4 --episodes 12` plays paired 18L and 100L races through real
+inputs. The JSON lines report each seed and a summary per level. Negative
+mean differences favor Bore. Failures cost 400 pieces. This compares
+piece efficiency, not equal compute: Bore uses width 192; Blockfish uses
+its default 50,000-node search.
+
+### Episode API
 
 - `CheeseEnv` — episode parameters: level (cheese lines to dig), stack height
   (Jstris keeps 9), messiness, refill semantics (Jstris vs TETR.IO), hold,
