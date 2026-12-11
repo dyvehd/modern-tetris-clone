@@ -12,47 +12,91 @@ from .constants import (
     FIELD_H,
     FIELD_W,
     FULL_ROW,
+    KICKS_180,
+    KICKS_I,
+    KICKS_JLSTZ,
     PIECE_CELLS,
     PIECE_ROWS,
     PieceType,
+    T_BOX_CORNERS,
+    T_FRONT_CORNERS,
 )
 
 
-def _shift(mask: int, x: int) -> int | None:
-    """Shift a row mask horizontally; None means it left the field."""
-    if x >= 0:
-        if mask << x >= 1 << FIELD_W:
-            return None
-        return mask << x
-    if mask & ((1 << -x) - 1):  # cells fall off the left edge
-        return None
-    return mask >> -x
+def _positioned_masks(piece: PieceType, rot: int) -> dict[int, tuple[tuple[int, int], ...]]:
+    """Legal box origins include negative x when the left columns are blank."""
+    cells = PIECE_CELLS[piece][rot]
+    left = min(x for x, _ in cells)
+    right = max(x for x, _ in cells)
+    return {
+        x: tuple((dy, (mask >> left) << (x + left)) for dy, mask in PIECE_ROWS[piece][rot])
+        for x in range(-left, FIELD_W - right)
+    }
+
+
+_MASKS = {p: tuple(_positioned_masks(p, r) for r in range(4)) for p in PieceType}
 
 
 def collides(rows: list[int], piece: PieceType, rot: int, x: int, y: int) -> bool:
     """Would the piece at (x, y) overlap the stack or leave the field?"""
-    for dy, mask in PIECE_ROWS[piece][rot]:
-        ry = y + dy
-        if ry < 0 or ry >= FIELD_H:
-            return True
-        shifted = _shift(mask, x)
-        if shifted is None or rows[ry] & shifted:
+    masks = _MASKS[piece][rot].get(x)
+    if masks is None or y + masks[0][0] < 0 or y + masks[-1][0] >= FIELD_H:
+        return True
+    for dy, mask in masks:
+        if rows[y + dy] & mask:
             return True
     return False
 
 
 def ghost_y(rows: list[int], piece: PieceType, rot: int, x: int, y: int) -> int:
     """Lowest valid y for the piece (hard-drop / ghost position)."""
-    while not collides(rows, piece, rot, x, y + 1):
-        y += 1
-    return y
+    masks = _MASKS[piece][rot].get(x)
+    if masks is None or y + 1 + masks[0][0] < 0:
+        return y
+    # Each mask can descend only as far as its first obstacle. Scan the
+    # lowest first so the floor bounds every subsequent scan.
+    limit = FIELD_H - 1 - masks[-1][0]
+    for dy, mask in reversed(masks):
+        i = y + dy
+        end = limit + dy
+        while i < end and not rows[i + 1] & mask:
+            i += 1
+        limit = i - dy
+        if limit == y:
+            break
+    return limit
 
 
 def merge_piece(rows: list[int], piece: PieceType, rot: int, x: int, y: int) -> None:
-    for dy, mask in PIECE_ROWS[piece][rot]:
-        shifted = _shift(mask, x)
-        assert shifted is not None, "merge called on an out-of-field position"
-        rows[y + dy] |= shifted
+    for dy, mask in _MASKS[piece][rot][x]:
+        rows[y + dy] |= mask
+
+
+def rotation_target(
+    rows: list[int], piece: PieceType, rot: int, x: int, y: int, delta: int
+) -> tuple[int, int, int, int] | None:
+    """First fitting SRS test as (rotation, x, y, kick index)."""
+    if piece is PieceType.O:
+        return None
+    new_rot = (rot + delta) % 4
+    table = KICKS_180 if delta == 2 else KICKS_I if piece is PieceType.I else KICKS_JLSTZ
+    for i, (kx, ky) in enumerate(table[rot, new_rot]):
+        nx, ny = x + kx, y - ky
+        if not collides(rows, piece, new_rot, nx, ny):
+            return new_rot, nx, ny, i
+    return None
+
+
+def tspin_corners(rows: list[int], rot: int, x: int, y: int, upgrade: bool) -> str:
+    """Classify a T whose final movement was a rotation."""
+    occupied = []
+    for dx, dy in T_BOX_CORNERS:
+        cx, cy = x + dx, y + dy
+        occupied.append(not (0 <= cx < FIELD_W and 0 <= cy < FIELD_H) or (rows[cy] >> cx) & 1)
+    if sum(occupied) < 3:
+        return "none"
+    a, b = T_FRONT_CORNERS[rot]
+    return "full" if upgrade or (occupied[a] and occupied[b]) else "mini"
 
 
 def full_rows(rows: list[int]) -> list[int]:
@@ -133,19 +177,21 @@ def piece_from_cells(cells) -> PieceType | None:
             if rnorm == norm:
                 return piece
     return None
+
+
 def from_ascii(art: str) -> list[int]:
     """Build a 40-row field from bottom-anchored ASCII art.
 
     Only the last lines matter; art is aligned to the bottom of the field.
     '#' or 'X' = filled, '.' or ' ' = empty. Lines beyond 40 are ignored.
     """
-    lines = [ln for ln in art.strip("\n").splitlines()]
+    lines = art.strip("\n").splitlines()
     rows = [0] * FIELD_H
     base = FIELD_H - len(lines)
     for i, line in enumerate(lines):
         ry = base + i
         if ry < 0:
-            break
+            continue
         for x, ch in enumerate(line[:FIELD_W]):
             if ch in "#Xx":
                 rows[ry] |= 1 << x

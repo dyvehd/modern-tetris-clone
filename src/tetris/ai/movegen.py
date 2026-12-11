@@ -12,19 +12,9 @@ Finite soft drop (stopping mid-column) is deliberately NOT an edge. Nearly
 all competitive play uses infinite SDF, and placements that require a
 mid-air stop are rare and generally poor moves — the cost of losing them
 is far smaller than the cost of carrying finite-SDF timing/replay edge
-cases through the whole AI stack. Every T-spin entry survives the cut:
-the pre-rotation rest is always a column ghost (sonic-reachable), the slot
-entry is the kick, and the lock is a zero-distance hard drop.
-
-The engine is the rule authority. This module mirrors ``Game._try_shift``
-/ ``_try_rotate`` and the infinite-SDF branch of ``_apply_gravity``
-exactly (same kick tables, only the first fitting kick applies, O never
-rotates) and mirrors the engine's spin bookkeeping: a placement only
-counts as a spin when the piece's final movement into the resting
-position was a rotation. Hard drop preserves that (``Game._hard_drop``
-never touches ``last_action``), so any state above the free-fall ghost
-carries its arrival class onto the ghost placement; shifts and gravity
-fall cancel it.
+cases through the whole AI stack. Rotations, kicks and corner checks use
+the same board primitives as Game. Only a rotation directly into a rest
+is spin-eligible: a hard drop that travels any distance is a fall.
 
 Movement states are tiny and closed: at most 4 rotations x 13 x-values x
 ~26 rows, deduped by a visited set — there is no state explosion to
@@ -39,16 +29,9 @@ from dataclasses import dataclass
 
 from ..engine import board as B
 from ..engine.constants import (
-    FIELD_H,
-    FIELD_W,
-    KICKS_180,
-    KICKS_I,
-    KICKS_JLSTZ,
     PIECE_CELLS,
     SPAWN_X,
     SPAWN_Y,
-    T_BOX_CORNERS,
-    T_FRONT_CORNERS,
     TSPIN_UPGRADE_KICKS,
     PieceType,
 )
@@ -58,11 +41,11 @@ from ..engine.game import Action
 # that feeds spin detection at lock time.
 CLS_PLAIN = 0  # arrived by a shift or soft drop — never a spin
 CLS_ROT = 1  # arrived by a rotation — spin-eligible
-CLS_UPGRADE = 2  # arrived by an upgrading rotation (TST kick): always full
+CLS_UPGRADE = 2  # fifth SRS quarter-turn kick, upgrades a mini
 
 _CLS_BIT = {CLS_PLAIN: 1, CLS_ROT: 2, CLS_UPGRADE: 4}
 
-_ROT_DELTAS = (1, -1, 2)  # CW, CCW, 180
+_ROTATIONS = ((1, Action.ROT_CW), (-1, Action.ROT_CCW), (2, Action.ROT_180))
 
 
 @dataclass(frozen=True)
@@ -84,50 +67,10 @@ class Placement:
 
 
 def spin_class(rows: list[int], piece: PieceType, rot: int, x: int, y: int, cls: int) -> str:
-    """Spin verdict for a resting piece at (x, y, rot) whose final movement
-    into the position had arrival class ``cls``. Mirrors ``Game._detect_tspin``
-    (Tetris-Friends ruleset, as Jstris: T only, 3-corner rule, front corners
-    split mini/full, TST-kick upgrade overrides both)."""
+    """Spin verdict for a resting placement with the given arrival class."""
     if piece is not PieceType.T or cls == CLS_PLAIN:
         return "none"
-    occupied = []
-    for ox, oy in T_BOX_CORNERS:
-        gx, gy = x + ox, y + oy
-        occupied.append(
-            gx < 0 or gx >= FIELD_W or gy < 0 or gy >= FIELD_H or (rows[gy] >> gx) & 1
-        )
-    if cls == CLS_UPGRADE:
-        return "full"  # the TST kick upgrades regardless of the corner split
-    if sum(occupied) >= 3:
-        f1, f2 = T_FRONT_CORNERS[rot]
-        if occupied[f1] and occupied[f2]:
-            return "full"
-        return "mini"
-    return "none"
-
-
-def _rotation_target(
-    rows: list[int], piece: PieceType, rot: int, x: int, y: int, delta: int, allow_180: bool
-) -> tuple[int, int, int, int] | None:
-    """Result state of a rotation, or None. Mirrors ``Game._try_rotate``:
-    only the first fitting kick applies, O never rotates."""
-    if piece is PieceType.O:
-        return None
-    if delta == 2 and not allow_180:
-        return None
-    new_rot = (rot + delta) % 4
-    if delta == 2:
-        table = KICKS_180
-    elif piece is PieceType.I:
-        table = KICKS_I
-    else:
-        table = KICKS_JLSTZ
-    for i, (kx, ky) in enumerate(table.get((rot, new_rot), ((0, 0),))):
-        nx, ny = x + kx, y - ky  # kick tables use +y = up (wiki convention)
-        if not B.collides(rows, piece, new_rot, nx, ny):
-            upgrade = i in TSPIN_UPGRADE_KICKS.get((rot, new_rot), frozenset())
-            return (new_rot, nx, ny, CLS_UPGRADE if upgrade else CLS_ROT)
-    return None
+    return B.tspin_corners(rows, rot, x, y, cls == CLS_UPGRADE)
 
 
 def successors(
@@ -144,13 +87,13 @@ def successors(
     ny = B.ghost_y(rows, piece, rot, x, y)
     if ny > y:
         out.append((rot, x, ny, CLS_PLAIN, Action.SOFT_DROP))
-    deltas: tuple[tuple[int, Action], ...] = (
-        (1, Action.ROT_CW), (-1, Action.ROT_CCW), (2, Action.ROT_180)
-    )
-    for delta, action in (deltas if allow_180 else deltas[:2]):
-        t = _rotation_target(rows, piece, rot, x, y, delta, allow_180)
-        if t is not None:
-            out.append((*t, action))
+    if piece is not PieceType.O:
+        for delta, action in (_ROTATIONS if allow_180 else _ROTATIONS[:2]):
+            target = B.rotation_target(rows, piece, rot, x, y, delta)
+            if target is not None:
+                new_rot, nx, ny, kick = target
+                upgrade = kick == 4 and (rot, new_rot) in TSPIN_UPGRADE_KICKS
+                out.append((new_rot, nx, ny, CLS_UPGRADE if upgrade else CLS_ROT, action))
     return out
 
 
@@ -158,9 +101,8 @@ def _movement_masks(
     rows: list[int], piece: PieceType, allow_180: bool
 ) -> dict[tuple[int, int, int], int]:
     """BFS from spawn over (rot, x, y) states; value = bitmask of the
-    arrival classes the state is reachable with. A state is re-enqueued
-    when it gains a class so the new class keeps propagating (successor
-    classes depend only on the edge, never on the parent's class)."""
+    arrival classes. Expand each position once: successor classes depend
+    only on the outgoing edge, never on how the parent was reached."""
     if B.collides(rows, piece, 0, SPAWN_X[piece], SPAWN_Y):
         return {}  # block out: the piece cannot spawn at all
     start = (0, SPAWN_X[piece], SPAWN_Y)
@@ -171,11 +113,10 @@ def _movement_masks(
         rot, x, y = state
         for n_rot, nx, ny, cls, _action in successors(rows, piece, rot, x, y, allow_180):
             key = (n_rot, nx, ny)
-            bit = _CLS_BIT[cls]
-            if masks.get(key, 0) & bit:
-                continue
-            masks[key] = masks.get(key, 0) | bit
-            queue.append(key)
+            previous = masks.get(key, 0)
+            if not previous:
+                queue.append(key)
+            masks[key] = previous | _CLS_BIT[cls]
     return masks
 
 
@@ -189,32 +130,12 @@ def enumerate_placements(
     The reported spin is the best class the position admits.
     """
     masks = _movement_masks(rows, piece, allow_180)
-    if not masks:
-        return []
-
-    # Free-fall ghost per (rot, x) column, from the highest visited state:
-    # every state at or above it hard-drops onto the ghost rest.
-    col_top: dict[tuple[int, int], int] = {}
-    for rot, x, y in masks:
-        key = (rot, x)
-        if key not in col_top or y < col_top[key]:
-            col_top[key] = y
-    col_ghost = {
-        key: B.ghost_y(rows, piece, key[0], key[1], y) for key, y in col_top.items()
-    }
-    col_bits: dict[tuple[int, int], int] = {key: 0 for key in col_ghost}
-    for (rot, x, y), bits in masks.items():
-        if y <= col_ghost[(rot, x)]:
-            col_bits[(rot, x)] |= bits
-
     out: list[Placement] = []
     seen: set[tuple] = set()
     for rot, x, y in sorted(masks):
         if not B.collides(rows, piece, rot, x, y + 1):
             continue  # not resting — just a waypoint state
         bits = masks[(rot, x, y)]
-        if y == col_ghost[(rot, x)]:
-            bits |= col_bits[(rot, x)]  # hard-drop preserves the arrival class
         cls = (
             CLS_UPGRADE
             if bits & _CLS_BIT[CLS_UPGRADE]

@@ -15,7 +15,7 @@ Node model (exactly the engine's hold rules — the transitions match
   queue[0]; a hold branch with an empty hold stashes queue[0] and places
   queue[1] (the engine consumes queue[0] to fill the hold) — the child's
   next piece is queue[2] there,
-- the child of a hold cannot hold again immediately (can_hold False).
+- the next spawn restores hold after any placement.
 
 One approximation, documented and affecting plan *accuracy* beyond what
 the agent commits, never legality:
@@ -220,7 +220,9 @@ class BeamAgent(BaseAgent):
         frontier = frontier[: self.width]
 
         for _ in range(self.depth - 1):
-            if not frontier:
+            # All plans at this ply have the same length. A deeper win
+            # cannot beat any of them under the pieces-first ordering.
+            if wins or not frontier:
                 break
             nxt: list[_Node] = []
             for node in frontier:

@@ -23,6 +23,7 @@ FIELD_H = 40  # 20 buffer rows on top + 20 visible rows
 VISIBLE_H = 20
 VISIBLE_TOP = FIELD_H - VISIBLE_H  # first visible row index (20)
 FULL_ROW = (1 << FIELD_W) - 1
+PREVIEW_COUNT = 5
 
 TICKS_PER_SEC = 60  # fixed logic rate; all engine timings are integer ticks
 
@@ -159,10 +160,8 @@ KICKS_I: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {
     (0, 3): ((0, 0), (-1, 0), (+2, 0), (-1, +2), (+2, -1)),
 }
 
-# 180-degree rotation kicks (SRS+ table, as used by Jstris' 180 option and
-# TETR.IO — osk's published "180 KICK TABLE"). Standard SRS has no 180
-# rotation; modern games add it with this universal table (applies to every
-# piece, I included). Offsets (dx, dy), **+y = up** like the tables above:
+# TETR.IO-style 180-degree kicks (osk's published "180 KICK TABLE").
+# Standard SRS has no 180 rotation. Offsets (dx, dy), **+y = up**:
 #   N->S "off-the-floor", S->N "off-the-ceiling", E/W->W/E horizontal unhooks
 #   and 2-up "jumps" (there are no downward 180 kicks on horizontal turns).
 KICKS_180: dict[tuple[int, int], tuple[tuple[int, int], ...]] = {
@@ -185,13 +184,9 @@ T_BOX_CORNERS: tuple[tuple[int, int], ...] = ((0, 0), (2, 0), (0, 2), (2, 2))
 # rot 0 points up -> top corners; rot 1 right -> right corners; etc.
 T_FRONT_CORNERS: dict[int, tuple[int, int]] = {0: (0, 1), 1: (1, 3), 2: (2, 3), 3: (0, 2)}
 
-# Kick tests whose use "upgrades" a mini T-spin to a full one (Tetris
-# Friends / Jstris: the T-Spin Triple kick — the last kick test, applied on
-# the 0=>R and 2=>L transitions).
-TSPIN_UPGRADE_KICKS: dict[tuple[int, int], frozenset[int]] = {
-    (0, 1): frozenset({4}),
-    (2, 3): frozenset({4}),
-}
+# A fifth SRS quarter-turn test moves the T by one column and two rows
+# (TST / Fin or their mirrors). It upgrades a mini, never a non-spin.
+TSPIN_UPGRADE_KICKS = frozenset(KICKS_JLSTZ)
 
 # Sidebar style values (per-cell, rendering only): -1 empty, -2 garbage,
 # -3 mouse-editor gray. Same gray color as garbage.

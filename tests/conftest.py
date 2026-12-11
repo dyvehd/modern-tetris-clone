@@ -47,3 +47,21 @@ def hard_drop(game: Game, held: frozenset[Btn] = frozenset()) -> None:
 
 def art_rows(art: str) -> list[int]:
     return B.from_ascii(art)
+
+
+def cheese_start(env, seed, *holes):
+    """Recreate a specific opening without depending on the garbage RNG."""
+    game = Game(env.game_config(), seed)
+    assert len(holes) == game.cheese_on_board
+    game.rows[-len(holes):] = [B.garbage_row(hole) for hole in holes]
+    game._cheese_hole = holes[-1]
+    return game
+
+
+def one_piece_possible(env, seed):
+    game = Game(env.game_config(), seed)
+    pair = set(game.queue[:2])
+    return not (
+        (game.rows[-1] == B.garbage_row(0) and pair == {PieceType.S, PieceType.O})
+        or (game.rows[-1] == B.garbage_row(9) and pair == {PieceType.Z, PieceType.O})
+    )

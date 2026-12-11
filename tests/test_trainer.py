@@ -195,13 +195,29 @@ class TestPlanLookahead:
             # the plan is about FUTURE pieces: beyond step 0, each step's
             # piece must be one of the bot's remaining sources (the queue
             # or a hold-out hold)
-            sources = set(g.queue[:7])
+            sources = {g.active.type, *g.queue[:5]}
             if g.hold_type is not None:
                 sources = sources | {g.hold_type}
             for step in plan[1:]:
                 assert step.piece in sources, (
                     f"plan step piece {step.piece} is not a future piece"
                 )
+        finally:
+            adv.close()
+
+    def test_plan_consumes_only_original_previews(self):
+        g = trainer_game()
+        token = piece_token(g)
+        g.queue[5] = PieceType((g.queue[5] + 1) % 7)
+        assert piece_token(g) == token
+        adv = Advisor(make_backend("cheese-beam"))
+        try:
+            for hold in (False, True):
+                piece = g.queue[0] if hold else g.active.type
+                p = enumerate_placements(g.rows, piece)[0]
+                child = adv._successor(g, PlanStep(piece, p.cells, hold))
+                assert child.active.type is g.queue[int(hold)]
+                assert child.queue == g.queue[1 + int(hold):5]
         finally:
             adv.close()
 

@@ -227,23 +227,23 @@ with `input_log_dir = "..."`). No file is created until a game starts.
 | Rule | Implementation | Default |
 | --- | --- | --- |
 | SRS wall kicks | Verbatim JLSTZ + I tables from [harddrop wiki](https://harddrop.com/wiki/SRS), pinned by tests (wiki convention +y-up, converted internally) | — |
-| 180° rotation | SRS+ kick table (osk's published TETR.IO "180 kick table"; the same table Jstris' 180 option uses per the now-removed wiki article). Universal — all pieces, I included. N→S/S→N off-the-floor/ceiling kicks, E⇄W only horizontal "unhook"/"zipper" kicks and 2-up "tall jumps", never downward. 180s count as rotations for T-spin detection (no mini-upgrade kicks on 180 transitions) | — |
-| 7-bag randomizer | Standard bag; deterministic per seed | — |
+| 180° rotation | TETR.IO-style six-test kicks (including I). Standard SRS quarter turns. Exact parity with Jstris 180s is unconfirmed. | — |
+| 7-bag randomizer | Shuffled bags; the seed fixes piece and garbage streams independently. Different refill timing no longer changes later bags. Historical cheese seeds produce different games; rerun both agents for paired comparisons. | — |
 | Spawn | Rows 21–22 from the bottom, fully above the visible field ("later games" behaviour per the SRS wiki); I on the lower row, JLSTZ lean left, O central; block-out + lock-out top-outs | — |
 | Ghost piece | Hard-drop shadow | on |
 | Hold | Once per piece, resets piece state | on |
 | IRS / IHS | **Off** (TGM-only; Jstris/TETR.IO/Nullpomino/Techmino don't rotate or hold a piece because the key was still held at spawn — verified against real games). Available as opt-in `irs_enabled`/`ihs_enabled` flags | off |
 | Initial DAS | Held direction carries across spawns (charges while pieces lock; 0 ARR spawns at the wall) | on |
-| Lock delay | 500 ms, move reset, **15-move budget**, new lowest row resets the budget, hard drop locks instantly | 500 ms / 15 |
+| Lock delay | Live Cheese races use the [Jstris timers](https://github.com/jezevec10/jstris-guide/blob/master/guide.md#lock-delay): 500 ms at rest, 5 s grounded with movement (rotation resets this), 20 s maximum lifetime. Other modes use a 15-move reset budget, renewed at each new lowest row. | 500 ms |
 | DAS / ARR | 167 ms / 33 ms (TETR.IO defaults); ARR 0 = instant to wall; opposite-direction press re-arms DAS | 167 / 33 |
 | SDF (soft drop factor) | 5× gravity while held | 5 |
 | Gravity | Fixed G or the Tetris Worlds marathon curve `(0.8 − 0.007(l−1))^(l−1)` s/row | per mode |
 | Line clear delay | **0 ms** (Jstris/TETR.IO style); ARE 0 | 0 |
-| T-spin detection | 3-corner rule (walls count), last successful movement must be a rotation; **mini** unless both front corners filled; the TST kick (5th test on 0⇒R / 2⇒L) upgrades to full. Gravity falls and successful shifts cancel; hard drops do **not** | — |
+| T-spin detection | [Three occupied corners](https://tetris.wiki/T-Spin), walls included, and rotation as the last movement. Both front corners or the fifth SRS quarter-turn kick give a full spin. A zero-distance hard drop preserves the spin; a fall of any distance cancels it. | — |
 | Scoring | Jstris: 100/300/500/800; T-spin 400/800/1200/1600; mini 100/200; mini TSD counts as TSD; PC +3000; B2B ×1.5 (score); combo +50×(combo−1); soft drop 1/cell, hard drop 2/cell | — |
 | Attack (garbage sent) | Jstris table: single 0, double 1, triple 2, quad 4, TSS 2, TSD 4, TST 6, mini TSS 0; B2B +1 (mini TSS keeps the chain but no bonus); PC = 10; combo table 0/0/1/1/1/2/2/3/3/4/4/4/5 (5 from the 13th consecutive clear) | — |
 | B2B chain | Quads + any line-clearing T-spin are difficult; non-difficult *clears* break it; non-clearing locks don't touch it | — |
-| Garbage | 500 ms delay, cancels against your outgoing attacks FIFO, cap 8 rows per rise, rises at spawn, single hole per row, overflow = top out | see config |
+| Garbage | 500 ms delay, cancels against outgoing attacks FIFO, waits through clearing combos, cap 8 rows per rise, single hole per row, overflow = top out | see config |
 
 Known intentional deviations / approximations (flagged for testing):
 
@@ -286,7 +286,7 @@ print(obs.score, obs.lines, obs.attack_sent)
   tensorization.
 - `env.clone()` deep-copies the full simulation (RNG included) for tree
   search; same seed ⇒ identical games (tested).
-- `reachable_placements()` BFS over (x, y, rot) with shifts/rotations and
+- `reachable_placements()` searches (x, y, rot) with shifts and kicked rotations and
   returns all hard-drop landings of the current piece — the standard
   interface for placement-selection AIs. It intentionally does *not* model
   lock-delay move resets or T-spin paths yet; use `step()` for those.
@@ -312,12 +312,9 @@ decoupled from **target-to-inputs navigation**.
   the predicted spin (asserted as a test oracle over every placement).
 - Movement model: **infinite soft drop only** (sonic drop) — competitive
   standard; placements that require stopping mid-fall are deliberately
-  unreachable, and every real spin entry survives the cut (pre-rotation
-  rest → kick → hard drop). A T-spin always ends rotation → hard drop.
+  unreachable. A T-spin path ends with rotation → zero-distance hard drop.
 - No finite-SDF timing, no lock-delay move budgets, no gravity clocks:
   0G reachability. Timing filters for real-time modes come later, on top.
-- Performance (CPython): ~2 ms per (board, piece) enumeration, ~0.5 ms per
-  path — the numbers that size a future beam search.
 
 ```python
 from tetris.ai import enumerate_placements, find_path
@@ -342,13 +339,13 @@ piece should lock); the harness navigates (movegen + pathfinder → inputs).
 
 - `CheeseEnv` — episode parameters: level (cheese lines to dig), stack height
   (Jstris keeps 9), messiness, refill semantics (Jstris vs TETR.IO), hold,
-  previews, piece cap. 0G + infinite SDF: pieces-per-dug-line is the only
+  previews (1–5, default 5), piece cap. 0G + infinite SDF: pieces-per-dug-line is the only
   measured skill.
 - `run_episode(agent, env, seed)` — one seeded episode. Two application
   modes: `navigate=True` converts each placement to its shortest input
   sequence and replays it through the real engine (full fidelity, per-piece
-  input log); `navigate=False` teleports + hard-drops (2 ticks/piece — same
-  cheese outcomes, the fast path for big batches). Illegal agent decisions
+  input log); `navigate=False` validates reachability and lock cells before
+  placing directly, without replaying inputs. Illegal agent decisions
   raise `InvalidDecision`; a piece cap turns unfinished episodes into
   `capped` results, never hangs.
 - `run_batch(...)` → `BatchResult` — ≥1,000-episode batches with win rate,
@@ -582,12 +579,12 @@ Things that most need human eyes on a real keyboard:
 
 1. **Spawn visibility** — pieces appear in the buffer rows above the skyline
    (Guideline rows 21–22) and drop into view, like TETR.IO's buffer rendering.
-2. **Lock delay feel** — 500 ms with 15 move-resets; sliding off a ledge
-   restarts on the next lowest row.
+2. **Lock delay feel** — check the three live Cheese timers separately
+   from the move-reset budget in other modes.
 3. **DAS/ARR** — 167/33 defaults; ARR 0 teleports to the wall; re-pressing
    the other direction resets DAS (matches TETR.IO default, no DCD yet).
 4. **T-spins** — mini vs full on front corners; TST kicks upgrade to full;
-   hard-dropped spins count; spins after a gravity fall do not.
+   only hard drops that travel zero rows preserve the spin.
 5. **180 rotation** — SRS+ kicks (osk's table): T on the floor N→S pops
    **up 1** ("off-the-floor"); horizontal 180s kick sideways ("unhook") or
    jump **up 2**, never down. If Jstris's 180 option ever feels different,

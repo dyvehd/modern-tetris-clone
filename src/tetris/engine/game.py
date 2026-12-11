@@ -13,15 +13,16 @@ Key rule sources:
     - SRS:            https://harddrop.com/wiki/SRS
     - T-spin:         https://harddrop.com/wiki/T-Spin (3-corner + front-corner
                       mini rule + TST-kick upgrade, walls count as filled)
-    - Lock delay:     500 ms, move reset, 15-move limit (Jstris/TETR.IO default),
-                      counter resets when the piece reaches a new lowest row
+    - Lock delay:     Guideline move-reset budget or Jstris L1/L2/L3 timers
     - Scoring/attack: https://harddrop.com/wiki/Jstris (see scoring.py)
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field, replace
+import random
+from copy import copy, deepcopy
+from dataclasses import dataclass, field
 from enum import IntEnum
 
 from . import board as B
@@ -29,15 +30,10 @@ from .constants import (
     EDITOR_GRAY,
     FIELD_H,
     FIELD_W,
-    KICKS_180,
-    KICKS_I,
-    KICKS_JLSTZ,
     PIECE_CELLS,
     PieceType,
     SPAWN_X,
     SPAWN_Y,
-    T_BOX_CORNERS,
-    T_FRONT_CORNERS,
     TICKS_PER_SEC,
     TSPIN_UPGRADE_KICKS,
     VISIBLE_TOP,
@@ -96,11 +92,8 @@ class GameConfig:
     goal_lines: int | None = None  # sprint/marathon goal; None = endless
     score_level_multiplier: bool = False  # Guideline marathon scoring style
     # Cheese (dig) race: the field starts with — and is topped back up to —
-    # this many garbage rows after every piece placement. 0 = off. Jstris
-    # keeps 9 cheese rows for every goal (10/18/100/∞); four-tris and
-    # Techmino use 10. With a goal, the refill is capped at the lines still
-    # needed, so the last clear finishes on an empty board (Techmino's
-    # dig_100l rule).
+    # this many garbage rows. With a goal, only the rows still needed
+    # can enter the field. See cheese_refill_on_clear for refill timing.
     cheese_rows: int = 0
     # Cheese messiness (TETR.IO's term, %): the chance per row that the hole
     # moves to a different column. 0% pins every hole to a single column
@@ -112,6 +105,7 @@ class GameConfig:
     # nothing, player junk included. TETR.IO-style (True): topped back up
     # after every placement, clears included.
     cheese_refill_on_clear: bool = False
+    jstris_lock: bool = False  # L2/L3 time limits instead of a move budget
 
 
 @dataclass
@@ -135,9 +129,8 @@ class Game:
 
     # field / pieces -----------------------------------------------------
     rows: list[int] = field(default_factory=lambda: [0] * FIELD_H, init=False)
-    # Parallel per-cell style grid for rendering only (piece PieceType value,
-    # -1 = empty, -2 = garbage). The AI-facing state is `rows` alone; AIs can
-    # ignore this. Kept in sync by _lock/_apply_due_garbage.
+    # Piece colors and row provenance: -1 empty, -2 cheese, -4 incoming
+    # garbage. Only clearing cheese advances a dig race.
     styles: list[list[int]] = field(init=False)
     bag: SevenBag = field(init=False)
     queue: list[PieceType] = field(default_factory=list, init=False)
@@ -154,6 +147,8 @@ class Game:
     move_resets: int = field(default=0, init=False)
     lock_timer: int = field(default=0, init=False)  # ticks grounded
     grounded: bool = field(default=False, init=False)
+    piece_ticks: int = field(default=0, init=False)
+    grounded_ticks: int = field(default=0, init=False)
     gravity_accum: float = field(default=0.0, init=False)
     # last successful movement, for T-spin eligibility:
     #   None, "rotate" (with kick bookkeeping), "shift", "fall"
@@ -167,6 +162,7 @@ class Game:
 
     # garbage ---------------------------------------------------------------
     garbage_queue: list[GarbageBatch] = field(default_factory=list, init=False)
+    _garbage_rng: random.Random = field(init=False, repr=False)
     _last_hole: int = field(default=-1, init=False)
 
     # cheese (dig) mode -------------------------------------------------------
@@ -200,6 +196,8 @@ class Game:
 
     def __post_init__(self) -> None:
         self.bag = SevenBag(self.seed)
+        # Hole draws must never change later bags (or vice versa).
+        self._garbage_rng = random.Random(None if self.seed is None else f"garbage:{self.seed}")
         self.styles = [[-1] * FIELD_W for _ in range(FIELD_H)]
         self._refill_queue()
         self._cheese_refill()  # cheese modes start on a full cheese stack
@@ -219,9 +217,17 @@ class Game:
         return self.tick_count / TICKS_PER_SEC
 
     def clone(self) -> Game:
-        import copy
-
-        return copy.deepcopy(self)
+        clone = copy(self)
+        clone.cfg = copy(self.cfg)
+        clone.rows = self.rows.copy()
+        clone.styles = [row.copy() for row in self.styles]
+        clone.active = copy(self.active)
+        clone.queue = self.queue.copy()
+        clone.bag = deepcopy(self.bag)
+        clone._garbage_rng = copy(self._garbage_rng)
+        clone.garbage_queue = [GarbageBatch(b.rows.copy(), b.due_tick) for b in self.garbage_queue]
+        clone.events = [event.copy() for event in self.events]
+        return clone
 
     # ------------------------------------------------------------------ tick
 
@@ -247,6 +253,8 @@ class Game:
             if self.active is None:  # hard drop may have ended the game
                 break
             self._apply_action(action, held)
+            if action is Action.HARD_DROP:
+                return  # no more inputs or gravity on the newly dealt piece
 
         if self.active is not None:
             self._apply_gravity(soft, held)
@@ -275,9 +283,17 @@ class Game:
     def _on_successful_move(self) -> None:
         """Move-reset: a successful shift/rotation while grounded restarts the
         lock timer, up to max_move_resets times per piece."""
-        if self.grounded and (self.cfg.max_move_resets < 0 or self.move_resets < self.cfg.max_move_resets):
+        if self.grounded and (
+            self.cfg.jstris_lock or self.cfg.max_move_resets < 0 or self.move_resets < self.cfg.max_move_resets
+        ):
             self.lock_timer = 0
             self.move_resets += 1
+        piece = self.active
+        if piece is not None:
+            self.grounded = B.collides(self.rows, piece.type, piece.rot, piece.x, piece.y + 1)
+            if piece.y > self.lowest_y:
+                self.lowest_y = piece.y
+                self.move_resets = self.lock_timer = 0
 
     def _try_shift(self, piece: ActivePiece, dx: int) -> bool:
         if B.collides(self.rows, piece.type, piece.rot, piece.x + dx, piece.y):
@@ -289,35 +305,24 @@ class Game:
 
     def _try_rotate(self, piece: ActivePiece, delta: int) -> bool:
         """Attempt an SRS rotation. Returns True if the piece moved."""
-        if piece.type is PieceType.O:
-            return False  # O rotation is a no-op: no kicks, no lock reset
-        new_rot = (piece.rot + delta) % 4
-        if delta == 2:
-            table = KICKS_180
-        elif piece.type is PieceType.I:
-            table = KICKS_I
-        else:
-            table = KICKS_JLSTZ
-        tests = table.get((piece.rot, new_rot), ((0, 0),))
-        for i, (kx, ky) in enumerate(tests):
-            nx, ny = piece.x + kx, piece.y - ky  # wiki kicks use +y = up
-            if not B.collides(self.rows, piece.type, new_rot, nx, ny):
-                self.last_rot_from = piece.rot
-                piece.rot, piece.x, piece.y = new_rot, nx, ny
-                self.last_rot_to = new_rot
-                self.last_kick_index = i
-                self.last_action = "rotate"
-                self._on_successful_move()
-                return True
-        return False
+        target = B.rotation_target(self.rows, piece.type, piece.rot, piece.x, piece.y, delta)
+        if target is None:
+            return False
+        self.last_rot_from = piece.rot
+        piece.rot, piece.x, piece.y, self.last_kick_index = target
+        self.last_rot_to = piece.rot
+        self.last_action = "rotate"
+        self.grounded_ticks = 0
+        self._on_successful_move()
+        return True
 
     def _hard_drop(self, piece: ActivePiece, held: frozenset[Btn]) -> None:
         gy = B.ghost_y(self.rows, piece.type, piece.rot, piece.x, piece.y)
         dist = gy - piece.y
         piece.y = gy
         self.score += 2 * dist
-        # Hard drop locks immediately and does NOT cancel T-spin eligibility
-        # (modern games count hard-dropped spins; last movement stays "rotate").
+        if dist:
+            self.last_action = "fall"
         self._lock(held)
 
     # -------------------------------------------------------------- gravity
@@ -325,39 +330,46 @@ class Game:
     def _apply_gravity(self, soft: bool, held: frozenset[Btn]) -> None:
         piece = self.active
         assert piece is not None
-        g = self._current_gravity_g()
-        sdf = self.cfg.soft_drop_factor
-        if soft and math.isinf(sdf):
-            distance = B.ghost_y(self.rows, piece.type, piece.rot, piece.x, piece.y) - piece.y
+        start = piece.y
+        self.piece_ticks += 1
+        if self.cfg.jstris_lock and self.piece_ticks >= 20 * TICKS_PER_SEC:
+            piece.y = B.ghost_y(self.rows, piece.type, piece.rot, piece.x, start)
+            if piece.y != start:
+                self.last_action = "fall"
+            self._lock(held)
+            return
+
+        if soft and math.isinf(self.cfg.soft_drop_factor):
+            piece.y = B.ghost_y(self.rows, piece.type, piece.rot, piece.x, start)
+            self.gravity_accum = 0.0
+            self.grounded = True
         else:
-            rate = g * (sdf if soft else 1.0)
-            self.gravity_accum += rate
-            distance = int(self.gravity_accum)
-        if distance > 0:
-            self.gravity_accum = max(0.0, self.gravity_accum - distance)
-            moved = 0
-            for _ in range(distance):
+            self.gravity_accum += self._current_gravity_g() * (self.cfg.soft_drop_factor if soft else 1.0)
+            while self.gravity_accum >= 1:
                 if B.collides(self.rows, piece.type, piece.rot, piece.x, piece.y + 1):
                     self.gravity_accum = 0.0
                     break
                 piece.y += 1
-                moved += 1
-                self.last_action = "fall"  # gravity fall cancels T-spin eligibility
-            if piece.y > self.lowest_y:
-                # Reaching a new lowest row resets the move-reset counter.
-                self.lowest_y = piece.y
-                self.move_resets = 0
-            if moved:
-                self.grounded = False
-                self.lock_timer = 0
+                self.gravity_accum -= 1
+            self.grounded = B.collides(self.rows, piece.type, piece.rot, piece.x, piece.y + 1)
 
-        self.grounded = B.collides(self.rows, piece.type, piece.rot, piece.x, piece.y + 1)
+        if piece.y > start:
+            self.last_action = "fall"
+            if soft:
+                self.score += piece.y - start
+        if piece.y > self.lowest_y:
+            self.lowest_y = piece.y
+            self.move_resets = self.lock_timer = 0
+
+        # Going airborne pauses the timer. Returning to the same height
+        # must not grant another reset after the move budget is exhausted.
         if self.grounded:
             self.lock_timer += 1
-            if self.lock_timer >= self.lock_delay_ticks:
+            self.grounded_ticks += 1
+            if self.lock_timer >= self.lock_delay_ticks or (
+                self.cfg.jstris_lock and self.grounded_ticks >= 5 * TICKS_PER_SEC
+            ):
                 self._lock(held)
-        else:
-            self.lock_timer = 0
 
     def _current_gravity_g(self) -> float:
         if not self.cfg.gravity_curve:
@@ -370,28 +382,11 @@ class Game:
     # ----------------------------------------------------------------- lock
 
     def _detect_tspin(self, piece: ActivePiece) -> str:
-        """Returns "none" | "mini" | "full" (Tetris-Friends ruleset, as Jstris)."""
+        """Classify a resting T using the three-corner and fifth-kick rules."""
         if piece.type is not PieceType.T or self.last_action != "rotate":
             return "none"
-        cx, cy = piece.x, piece.y
-        occupied = []
-        for ox, oy in T_BOX_CORNERS:
-            gx, gy = cx + ox, cy + oy
-            occupied.append(
-                gx < 0 or gx >= FIELD_W or gy < 0 or gy >= FIELD_H or (self.rows[gy] >> gx) & 1
-            )
-        total = sum(occupied)
-        f1, f2 = T_FRONT_CORNERS[piece.rot]
-        transition = (self.last_rot_from, self.last_rot_to)
-        if total >= 3:
-            if occupied[f1] and occupied[f2]:
-                return "full"
-            if self.last_kick_index in TSPIN_UPGRADE_KICKS.get(transition, frozenset()):
-                return "full"  # TST kick upgrade disregards the corner split
-            return "mini"
-        if self.last_kick_index in TSPIN_UPGRADE_KICKS.get(transition, frozenset()):
-            return "full"  # upgrade applies regardless of corner count
-        return "none"
+        upgrade = self.last_kick_index == 4 and (self.last_rot_from, self.last_rot_to) in TSPIN_UPGRADE_KICKS
+        return B.tspin_corners(self.rows, piece.rot, piece.x, piece.y, upgrade)
 
     def _lock(self, held: frozenset[Btn] = frozenset()) -> None:
         piece = self.active
@@ -425,7 +420,7 @@ class Game:
         n = len(cleared)
         if self.cfg.cheese_rows:
             # a cleared row that contained garbage counts as dug cheese
-            dug = sum(1 for i in cleared if any(v == -2 for v in self.styles[i]))
+            dug = sum(-2 in self.styles[i] for i in cleared)
             self.cheese_on_board -= dug
             self.cheese_dug += dug
             # Jstris: the downstack combo is any line clear — clearing player
@@ -437,7 +432,7 @@ class Game:
             # shift the style grid the same way
             drop = set(cleared)
             kept = [s for i, s in enumerate(self.styles) if i not in drop]
-            self.styles[:] = [[-1] * FIELD_W] * (FIELD_H - len(kept)) + kept
+            self.styles[:] = [[-1] * FIELD_W for _ in cleared] + kept
             self.lines += n
             if n == 4:
                 self.quads += 1
@@ -485,18 +480,19 @@ class Game:
 
         self.level = 1 + self.lines // 10
         self.active = None
+        if lockout:
+            self._game_over(won=False)
+            return
+        progress = self.cheese_dug if self.cfg.cheese_rows else self.lines
+        if self.cfg.goal_lines is not None and progress >= self.cfg.goal_lines:
+            self._game_over(won=True)
+            return
         if n and self.clear_delay_ticks > 0:
             self.spawn_delay = max(self.clear_delay_ticks, self.are_ticks)
         elif self.are_ticks > 0:
             self.spawn_delay = self.are_ticks
         else:
             self._spawn(held)  # ARE 0: next piece enters immediately
-
-        if lockout:
-            self._game_over(won=False)
-        progress = self.cheese_dug if self.cfg.cheese_rows else self.lines
-        if self.cfg.goal_lines is not None and progress >= self.cfg.goal_lines:
-            self._game_over(won=True)
 
     # ---------------------------------------------------------------- spawn
 
@@ -522,8 +518,8 @@ class Game:
             return
         holes: list[int] = []
         for _ in range(count):
-            if self._last_hole < 0 or self.bag.random() < 0.5:
-                self._last_hole = self.bag.randrange(FIELD_W)
+            if self._last_hole < 0 or self._garbage_rng.random() < 0.5:
+                self._last_hole = self._garbage_rng.randrange(FIELD_W)
             holes.append(self._last_hole)
         self.garbage_queue.append(
             GarbageBatch(rows=holes, due_tick=self.tick_count + self.garbage_delay_ticks)
@@ -532,25 +528,30 @@ class Game:
 
     def _apply_due_garbage(self) -> None:
         """Insert due garbage at the bottom, pushing the stack up."""
-        due_now = [b for b in self.garbage_queue if b.due_tick <= self.tick_count]
-        if not due_now:
-            return
-        rows_to_apply: list[int] = []
+        if self.combo or not self.garbage_queue:
+            return  # full blocking: cancel on clears, rise on a combo break
+        holes = []
         cap = self.cfg.garbage_cap_per_rise
-        for batch in due_now:
-            while batch.rows and len(rows_to_apply) < cap:
-                rows_to_apply.append(batch.rows.pop(0))
-        self.garbage_queue = [b for b in self.garbage_queue if b.rows]
-        if not rows_to_apply:
-            return
-        n = len(rows_to_apply)
-        overflow = any(self.rows[:n])
-        garbage_rows = [B.garbage_row(hole) for hole in rows_to_apply]
-        # Push the stack up (toward index 0): the top n rows are pushed out
-        # of the field, the garbage rows enter at the bottom.
-        self.rows[:] = self.rows[n:] + garbage_rows
-        garbage_styles = [[-2] * FIELD_W for _ in range(n)]
-        self.styles[:] = self.styles[n:] + garbage_styles
+        while self.garbage_queue and len(holes) < cap:
+            batch = self.garbage_queue[0]
+            if batch.due_tick > self.tick_count:
+                break
+            take = min(len(batch.rows), cap - len(holes))
+            holes.extend(batch.rows[:take])
+            del batch.rows[:take]
+            if not batch.rows:
+                self.garbage_queue.pop(0)
+        if holes:
+            self._rise(holes, -4)
+
+    def _rise(self, holes: list[int], style: int) -> None:
+        n = len(holes)
+        overflow = n > FIELD_H or any(self.rows[:n])
+        del self.rows[:n]
+        del self.styles[:n]
+        for hole in holes[-FIELD_H:] if n > FIELD_H else holes:
+            self.rows.append(B.garbage_row(hole))
+            self.styles.append([style] * FIELD_W)
         self.events.append({"kind": "garbage", "rows": n})
         if overflow:
             self._game_over(won=False)
@@ -564,11 +565,11 @@ class Game:
         adjacent holes never align (Jstris); at 0% the hole never moves."""
         prev = self._cheese_hole
         messiness = min(max(self.cfg.cheese_messiness, 0.0), 100.0) / 100.0
-        if prev >= 0 and self.bag.random() >= messiness:
+        if prev >= 0 and self._garbage_rng.random() >= messiness:
             return prev
         hole = prev
         while hole == prev:
-            hole = self.bag.randrange(FIELD_W)
+            hole = self._garbage_rng.randrange(FIELD_W)
         self._cheese_hole = hole
         return hole
 
@@ -589,14 +590,8 @@ class Game:
         count = self._cheese_target() - self.cheese_on_board
         if count <= 0:
             return
-        overflow = any(self.rows[:count])
-        for _ in range(count):
-            self.rows[:] = self.rows[1:] + [B.garbage_row(self._next_cheese_hole())]
-            self.styles[:] = self.styles[1:] + [[-2] * FIELD_W]
         self.cheese_on_board += count
-        self.events.append({"kind": "garbage", "rows": count})
-        if overflow:
-            self._game_over(won=False)
+        self._rise([self._next_cheese_hole() for _ in range(count)], -2)
 
     def _spawn(
         self,
@@ -627,7 +622,7 @@ class Game:
             self.cfg.ihs_enabled
             and self.cfg.hold_enabled
             and forced_type is None  # a hold swap cannot chain into itself
-            and self.can_hold
+            and reset_hold
             and Btn.HOLD in held
         )
         if ihs:
@@ -638,6 +633,9 @@ class Game:
             self.events.append({"kind": "hold"})
 
         piece = ActivePiece(piece_type, 0, SPAWN_X[piece_type], SPAWN_Y)
+        self.grounded = False
+        self.piece_ticks = self.grounded_ticks = 0
+        self.last_action = None
 
         # IRS (TGM-style, off by default): rotation button(s) held at spawn
         # rotate the piece as it enters.
@@ -649,10 +647,8 @@ class Game:
                 irs_delta = 1
             elif Btn.ROT_CCW in held:
                 irs_delta = -1
-            if irs_delta and piece.type is not PieceType.O:
-                saved = replace(piece)
-                if not self._try_rotate(piece, irs_delta):
-                    piece.rot, piece.x, piece.y = saved.rot, saved.x, saved.y
+            if irs_delta:
+                self._try_rotate(piece, irs_delta)
 
         if B.collides(self.rows, piece.type, piece.rot, piece.x, piece.y):
             # Block out: no room at the spawn location.
@@ -666,8 +662,7 @@ class Game:
         self.lock_timer = 0
         self.grounded = False
         self.gravity_accum = 0.0
-        self.last_action = None
-        self.can_hold = reset_hold and not ihs
+        self.can_hold = self.cfg.hold_enabled and reset_hold and not ihs
 
     def _take_from_queue(self) -> PieceType:
         self._refill_queue()
@@ -711,7 +706,8 @@ class Game:
         pieces of the current bag were already dealt before the sequence —
         it positions where the bag boundaries (preview separators) fall.
         An empty sequence clears the queue, i.e. back to pure random bags."""
-        self.queue[:] = list(pieces)
+        self.bag.discard_remainder()
+        self.queue[:] = pieces
         self.bag_pos = bag_offset % 7
         self._refill_queue()
 

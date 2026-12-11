@@ -12,6 +12,7 @@ import math
 from statistics import fmean
 
 import pytest
+from conftest import cheese_start, one_piece_possible
 
 from tetris.ai import (
     CheeseEnv,
@@ -26,7 +27,7 @@ from tetris.ai import (
     enumerate_placements,
     stack_height,
 )
-from tetris.ai.cheese import BatchResult
+from tetris.ai.cheese import BatchResult, run_episode_from
 from tetris.ai.movegen import Placement
 from tetris.engine import board as B
 from tetris.engine.constants import FIELD_H, FIELD_W, PieceType
@@ -137,31 +138,29 @@ def test_level1_greedy_holds_to_dig():
     assert d.hold and d.placement.piece is PieceType.T
 
 
-def test_level1_pinned_impossible1_edges():
+def test_level1_impossible1_edges():
     # seeds where no single placement clears the line (verified by
     # exhaustive enumeration): greedy finds the true 2-piece minimum
     env = CheeseEnv(level=1)
     # hole 0, active S (can't reach col 0), hold brings O (can't dig)
-    r = run_episode(GreedyDigAgent(), env, 400012, navigate=False)
+    r = run_episode_from(cheese_start(env, 400012, 0), GreedyDigAgent(), env)
     assert (r.first_piece, r.pieces, r.reason) == (PieceType.S, 2, "cleared")
     # hole 9, active Z (can't reach col 9), hold brings O
-    r = run_episode(GreedyDigAgent(), env, 401439, navigate=False)
+    r = run_episode_from(cheese_start(env, 401439, 9), GreedyDigAgent(), env)
     assert (r.first_piece, r.pieces, r.reason) == (PieceType.Z, 2, "cleared")
     # hole 0, active O, hold brings S (can't reach col 0), queue then L:
     # 2 pieces suffice (S as a step, L digs) but greedy's 1-ply myopia
     # costs one piece — 3, not 2. The gap search must close.
-    r = run_episode(GreedyDigAgent(), env, 401938, navigate=False)
+    r = run_episode_from(cheese_start(env, 401938, 0), GreedyDigAgent(), env)
     assert (r.first_piece, r.pieces, r.reason) == (PieceType.O, 3, "cleared")
 
 
-def test_level1_optimum_stats_pinned():
-    # 500-episode sweep pinned: 99.2% win in 1 piece, the rest are the S/Z/O
-    # edge-column 2-piece minimums (larger sweeps in the 20k run: 99.0%)
+def test_level1_batch_matches_diggable_openings():
     env = CheeseEnv(level=1)
     batch = run_batch(GreedyDigAgent(), env, 500, seed0=200000)
     assert batch.win_rate == 1.0
-    assert batch.pieces.count(1) == 496
-    assert batch.pieces.count(2) == 4
+    for seed, pieces in zip(batch.seeds, batch.pieces):
+        assert (pieces == 1) == one_piece_possible(env, seed)
     assert max(batch.pieces) <= 7
 
 
@@ -202,8 +201,14 @@ def test_determinism():
 
 def test_topout_and_cap_accounting():
     env = CheeseEnv(level=10)
-    # greedy tops out on some seeds (pinned: seed 0) — reason "topout", dug < level
-    r = run_episode(GreedyDigAgent(), env, 0, navigate=False)
+
+    class StackCenter:
+        def decide(self, obs):
+            from tetris.engine.constants import SPAWN_X
+
+            return Decision(next(p for p in obs.placements() if p.rot == 0 and p.x == SPAWN_X[obs.active]))
+
+    r = run_episode(StackCenter(), env, 0, navigate=False)
     assert r.reason == "topout" and not r.won and r.dug < env.level
     # a tiny piece cap turns an unfinished episode into "capped" without
     # raising — failures are outcomes, not errors
@@ -246,6 +251,28 @@ def test_invalid_decisions_raise():
         run_episode(FloatingAgent(), env, 0, navigate=False)
 
 
+@pytest.mark.parametrize("navigate", [False, True])
+def test_reject_sealed_rest_and_misreported_cells(navigate):
+    env = CheeseEnv(level=1)
+    game = cheese_start(env, 500002, 5)
+    game.rows[36] = B.garbage_row(0)  # O cannot pass through the roof
+    game.tick()
+    assert game.active.type is PieceType.O
+
+    class Fixed:
+        def __init__(self, placement):
+            self.placement = placement
+
+        def decide(self, obs):
+            return Decision(self.placement)
+
+    sealed = Placement(PieceType.O, 0, 2, 37, "none", ((37, 2), (37, 3), (38, 2), (38, 3)))
+    wrong_cells = Placement(PieceType.O, 0, 2, 34, "none", sealed.cells)
+    for target in (sealed, wrong_cells):
+        with pytest.raises(InvalidDecision):
+            run_episode_from(game.clone(), Fixed(target), env, navigate=navigate)
+
+
 def test_hold_disabled():
     env = CheeseEnv(level=1, hold_enabled=False)
     game = Game(env.game_config(), seed=500002)
@@ -264,6 +291,7 @@ def test_hold_disabled_obs_reports_no_hold():
 
         def decide(self, obs):
             assert obs.can_hold is False
+            assert not obs.hold_placements()
             return Decision(obs.placements()[0])
 
     run_episode(HoldSpy(), env, 500002, navigate=False)
@@ -323,6 +351,7 @@ def test_obs_is_immutable_snapshot():
     env = CheeseEnv(level=10)
     run_episode(Spy(), env, 3, navigate=False)
     assert captured
+    assert all(len(obs.queue) == 5 for obs in captured)
 
 
 def test_env_validation():
@@ -334,6 +363,8 @@ def test_env_validation():
         CheeseEnv(messiness=101)
     with pytest.raises(ValueError):
         CheeseEnv(previews=0)
+    with pytest.raises(ValueError):
+        CheeseEnv(previews=6)
     with pytest.raises(ValueError):
         CheeseEnv(piece_cap=0)
 

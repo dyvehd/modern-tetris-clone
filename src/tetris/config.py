@@ -126,6 +126,8 @@ def make_mode_config(mode: str, base: AppConfig) -> tuple[GameConfig, bool]:
     # wins over the 9-row Jstris preset in the cheese modes — but must not
     # leak into non-cheese modes
     if "cheese_rows" in overrides:
+        if not preset.get("ai_trainer"):
+            overrides["jstris_lock"] = True
         if base.rules.cheese_rows > 0:
             overrides["cheese_rows"] = base.rules.cheese_rows
     else:

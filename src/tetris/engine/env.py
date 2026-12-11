@@ -18,8 +18,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .board import collides, ghost_y
-from .constants import PieceType, SPAWN_X, SPAWN_Y
+from .board import collides, ghost_y, rotation_target
+from .constants import PREVIEW_COUNT, PieceType, SPAWN_X, SPAWN_Y
 from .game import Action, Btn, Game, GameConfig
 
 __all__ = ["Action", "Btn", "Game", "GameConfig", "TetrisEnv", "Observation", "reachable_placements"]
@@ -57,7 +57,7 @@ class TetrisEnv:
     # ------------------------------------------------------------- lifecycle
 
     def reset(self, seed: int | None = None) -> Observation:
-        self.game = Game(self.game.cfg, seed)
+        self.game = Game(self.game.cfg, self.game.seed if seed is None else seed)
         return self.observe()
 
     def step(self, action: Action, held: frozenset[Btn] = frozenset()) -> tuple[Observation, dict]:
@@ -65,9 +65,9 @@ class TetrisEnv:
         self.game.tick([action], held)
         return self.observe(), self.info()
 
-    def step_tick(self, actions: list[Action] = (), held: frozenset[Btn] = frozenset()) -> tuple[Observation, dict]:
+    def step_tick(self, actions: list[Action] | tuple[Action, ...] = (), held: frozenset[Btn] = frozenset()) -> tuple[Observation, dict]:
         """Advance one logic tick with several simultaneous actions."""
-        self.game.tick(list(actions), held)
+        self.game.tick(actions, held)
         return self.observe(), self.info()
 
     def add_garbage(self, rows: int) -> None:
@@ -81,9 +81,9 @@ class TetrisEnv:
         return Observation(
             rows=tuple(g.rows),
             piece=(g.active.type, g.active.rot, g.active.x, g.active.y) if g.active else None,
-            next=tuple(g.queue[:5]),
+            next=tuple(g.queue[:PREVIEW_COUNT]),
             hold=g.hold_type,
-            can_hold=g.can_hold,
+            can_hold=g.cfg.hold_enabled and g.can_hold and not g.over,
             combo=g.combo,
             b2b=g.b2b_chain,
             score=g.score,
@@ -103,41 +103,11 @@ class TetrisEnv:
     # ----------------------------------------------------------- AI helpers
 
     def reachable_placements(self) -> list[tuple[int, int, int]]:
-        """All (x, rot, y) hard-drop landing spots for the active piece,
-        via BFS over (x, y, rot) with shifts and rotations (no gravity)."""
-        g = self.game
-        if g.active is None:
+        """Hard-drop landing spots via shifts and kicked rotations, without gravity."""
+        p = self.game.active
+        if p is None:
             return []
-        piece = g.active.type
-        seen: set[tuple[int, int, int]] = set()
-        frontier: list[tuple[int, int, int]] = []
-        start = (g.active.x, g.active.y, g.active.rot)
-        frontier.append(start)
-        seen.add(start)
-        landings: dict[tuple[int, int], tuple[int, int, int]] = {}
-        while frontier:
-            x, y, rot = frontier.pop()
-            gy = ghost_y(g.rows, piece, rot, x, y)
-            landing = (x, rot, gy)
-            key = (x, rot, gy)
-            if key not in landings:
-                landings[key] = landing
-            moves = (
-                (x - 1, y, rot),
-                (x + 1, y, rot),
-                (x, y, (rot + 1) % 4),
-                (x, y, (rot - 1) % 4),
-                (x, y, (rot + 2) % 4),
-            )
-            for nx, ny, nrot in moves:
-                state = (nx, ny, nrot)
-                if state in seen:
-                    continue
-                if collides(g.rows, piece, nrot, nx, ny):
-                    continue
-                seen.add(state)
-                frontier.append(state)
-        return sorted(landings.values())
+        return _landings(self.game.rows, p.type, (p.x, p.y, p.rot))
 
     def clone(self) -> TetrisEnv:
         env = TetrisEnv.__new__(TetrisEnv)
@@ -148,23 +118,30 @@ class TetrisEnv:
 def reachable_placements(rows: list[int], piece: PieceType) -> list[tuple[int, int, int]]:
     """Standalone placement search from the spawn position (module-level
     helper for batch simulation / feature engineering)."""
-    seen: set[tuple[int, int, int]] = {(SPAWN_X[piece], SPAWN_Y, 0)}
-    frontier = [(SPAWN_X[piece], SPAWN_Y, 0)]
-    landings: dict[tuple[int, int], tuple[int, int, int]] = {}
+    return _landings(rows, piece, (SPAWN_X[piece], SPAWN_Y, 0))
+
+
+def _landings(rows: list[int], piece: PieceType, start: tuple[int, int, int]) -> list[tuple[int, int, int]]:
+    x, y, rot = start
+    if collides(rows, piece, rot, x, y):
+        return []
+    seen = {start}
+    frontier = [start]
+    landings = set()
     while frontier:
         x, y, rot = frontier.pop()
-        gy = ghost_y(rows, piece, rot, x, y)
-        landings.setdefault((x, rot), (x, rot, gy))
-        for nx, ny, nrot in (
-            (x - 1, y, rot),
-            (x + 1, y, rot),
-            (x, y, (rot + 1) % 4),
-            (x, y, (rot - 1) % 4),
-            (x, y, (rot + 2) % 4),
-        ):
-            state = (nx, ny, nrot)
-            if state in seen or collides(rows, piece, nrot, nx, ny):
-                continue
-            seen.add(state)
-            frontier.append(state)
-    return sorted(landings.values())
+        landings.add((x, rot, ghost_y(rows, piece, rot, x, y)))
+        for nx in (x - 1, x + 1):
+            state = (nx, y, rot)
+            if state not in seen and not collides(rows, piece, rot, nx, y):
+                seen.add(state)
+                frontier.append(state)
+        for delta in (1, -1, 2):
+            target = rotation_target(rows, piece, rot, x, y, delta)
+            if target is not None:
+                nr, nx, ny, _ = target
+                state = (nx, ny, nr)
+                if state not in seen:
+                    seen.add(state)
+                    frontier.append(state)
+    return sorted(landings)

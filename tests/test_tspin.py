@@ -73,14 +73,27 @@ def test_tst_kick_upgrades_mini_to_full():
     assert _detect(game, 0, 0, 1, 4) == "full"  # kick test 5 on 0=>R
 
 
-def test_tst_kick_only_on_0r_and_2l():
+def test_mirrored_fifth_kick_requires_three_corners():
     game = make_game()
     rows = [0] * 40
-    rows[36] |= 1 << 4
-    rows[38] |= (1 << 4) | (1 << 6)
-    _prep(game, rows, rot=0, x=4, y=36)
-    # Same corners, but the 5th test on 0=>L is not a TST kick: still mini.
-    assert _detect(game, 0, 0, 3, 4) == "mini"
+    rows[37] = 1 << 6
+    rows[39] = (1 << 4) | (1 << 6)
+    _prep(game, rows, rot=3, x=4, y=37)
+    assert _detect(game, 3, 0, 3, 0) == "mini"
+    assert _detect(game, 3, 0, 3, 4) == "full"
+    assert _detect(game, 3, 1, 3, 4) == "mini"  # not a quarter turn
+    game.rows[37] = 0
+    assert _detect(game, 3, 0, 3, 4) == "none"
+
+
+def test_positive_distance_hard_drop_cancels_rotation():
+    game = make_game()
+    game.rows[37] = 1 << 3
+    game.rows[39] = (1 << 3) | (1 << 5)
+    place(game, PieceType.T, x=3, y=24)
+    game.tick([Action.ROT_CW, Action.HARD_DROP])
+    assert game.events[0]["cells"] == ((37, 4), (38, 4), (38, 5), (39, 4))
+    assert game.tspins == 0
 
 
 def test_last_action_must_be_rotation():

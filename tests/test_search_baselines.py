@@ -12,6 +12,7 @@ refill destroyed).
 
 import pytest
 from unittest import mock
+from conftest import cheese_start, one_piece_possible
 
 from tetris.ai import (
     BeamAgent,
@@ -23,7 +24,7 @@ from tetris.ai import (
     run_episode,
 )
 from tetris.ai import search
-from tetris.ai.cheese import _observe
+from tetris.ai.cheese import _observe, run_episode_from
 from tetris.ai.eval import (
     EvalWeights,
     column_heights,
@@ -137,7 +138,8 @@ def test_edge_seed_two_piece_minimums():
     agents = [OnePlyAgent(), BeamAgent(width=40, depth=5), BeamAgent(width=8, depth=3)]
     for seed, first in [(401938, PieceType.O), (400012, PieceType.S), (401439, PieceType.Z)]:
         for agent in agents:
-            r = run_episode(agent, env, seed, navigate=False)
+            hole = 9 if first is PieceType.Z else 0
+            r = run_episode_from(cheese_start(env, seed, hole), agent, env)
             assert (r.first_piece, r.pieces, r.reason) == (first, 2, "cleared"), (
                 seed, agent.name, r.pieces,
             )
@@ -147,18 +149,19 @@ def test_greedy_still_misses_401938():
     # the documented baseline gap: greedy's 1-ply lexicographic takes 3
     # on 401938 (O junk, L junk, I dig) — the myopia cost search recovers
     env = CheeseEnv(level=1)
-    r = run_episode(GreedyDigAgent(), env, 401938, navigate=False)
+    r = run_episode_from(cheese_start(env, 401938, 0), GreedyDigAgent(), env)
     assert (r.pieces, r.reason) == (3, "cleared")
 
 
 def test_level1_search_stays_optimal():
     # the search agents must not regress the level-1 optimum: 1 piece on
-    # every seed where 1 piece wins (the greedy sweep pin: 496/500)
+    # every seed where 1 piece wins.
     env = CheeseEnv(level=1)
     for agent in [OnePlyAgent(), BeamAgent(width=20, depth=4)]:
         batch = run_batch(agent, env, 500, seed0=200000)
         assert batch.win_rate == 1.0
-        assert batch.pieces.count(1) == 496
+        for seed, pieces in zip(batch.seeds, batch.pieces):
+            assert (pieces == 1) == one_piece_possible(env, seed)
         assert max(batch.pieces) <= 3  # worst case: the 2-piece edges + 1
 
 
@@ -219,10 +222,11 @@ def test_l2_seed35_two_piece_win():
     # a legal 2-piece solution exists (S then L, replayed through the real
     # engine in their e8 witness). The corrected beam must take 2.
     env = CheeseEnv(level=2)
-    r = run_episode(BeamAgent(width=20, depth=4), env, 35, navigate=False)
+    game = cheese_start(env, 35, 6, 9)
+    r = run_episode_from(game.clone(), BeamAgent(width=20, depth=4), env)
     assert r.won and r.pieces == 2
     # and through real inputs — the navigated path must agree
-    n = run_episode(BeamAgent(width=20, depth=4), env, 35, navigate=True)
+    n = run_episode_from(game, BeamAgent(width=20, depth=4), env, navigate=True)
     assert (n.won, n.pieces) == (True, 2)
 
 

@@ -50,7 +50,7 @@ import ctypes
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from ..engine.constants import PIECE_CELLS, PieceType
+from ..engine.constants import PIECE_CELLS, PREVIEW_COUNT, PieceType
 from ..engine.game import Game
 
 # The bots/ tree lives at the repo root — reachable from this file as
@@ -190,7 +190,7 @@ class NativeBeamBackend(Backend):
             active=game.active.type,
             hold=game.hold_type,
             can_hold=game.can_hold and game.cfg.hold_enabled,
-            queue=tuple(game.queue[:5]),
+            queue=tuple(game.queue[:PREVIEW_COUNT]),
             cheese_on_board=game.cheese_on_board,
             cheese_dug=game.cheese_dug,
             goal=game.cfg.goal_lines or 0,
@@ -342,7 +342,7 @@ class MisaMinoBackend(Backend):
         import time
 
         rows = (ctypes.c_ushort * 40)(*game.rows)
-        queue = game.queue[:5]
+        queue = game.queue[:PREVIEW_COUNT]
         nxt = (ctypes.c_ubyte * max(1, len(queue)))(
             *[_TO_MM[p] for p in queue]
         )
@@ -539,21 +539,6 @@ class ColdClearBackend(Backend):
                 frow[x] = bool(row >> x & 1)
         return field
 
-    def _bag_remain(self, game: Game) -> int:
-        # EnumSet bit per CCPiece still in the current 7-bag. CC removes
-        # each queued piece from the bag set as it is added, so the set
-        # must include the queued pieces (active + previews) plus our
-        # un-dealt bag remainder. Approximation at bag boundaries: a piece
-        # queued from a previous bag masks its un-dealt twin — with
-        # speculation off CC never extends past the visible queue, so the
-        # bag set is not consulted for piece generation.
-        remain = 0
-        for p in game.bag._bag:
-            remain |= 1 << _TO_CC[p]
-        for p in [game.active.type, *game.queue[:5]] if game.active else game.queue[:5]:
-            remain |= 1 << _TO_CC[p]
-        return remain
-
     def _launch(self, game: Game) -> None:
         lib = self._lib
         opts = _CCOptions()
@@ -568,7 +553,7 @@ class ColdClearBackend(Backend):
         # CC's queue convention: the FIRST queue piece is the current piece
         # (advance_queue pops it to spawn; a hold pops it into the hold
         # slot). Pass [active] + previews.
-        queue = [game.active.type, *game.queue[:5]]
+        queue = [game.active.type, *game.queue[:PREVIEW_COUNT]]
         self._hold_ptr = (
             ctypes.c_int(_TO_CC[game.hold_type])
             if game.hold_type is not None
@@ -580,7 +565,7 @@ class ColdClearBackend(Backend):
             ctypes.byref(self._weights),
             None,  # no book (null-checked upstream)
             self._field(game),
-            self._bag_remain(game),
+            (1 << len(PieceType)) - 1,  # speculation off; no access to the undealt bag
             ctypes.byref(self._hold_ptr) if self._hold_ptr is not None else None,
             game.b2b_chain > 0,
             game.combo,
@@ -751,7 +736,7 @@ class FusionBackend(Backend):
         import time
 
         rows = (ctypes.c_ushort * 40)(*game.rows)
-        queue = game.queue[:5]
+        queue = game.queue[:PREVIEW_COUNT]
         nxt = (ctypes.c_ubyte * max(1, len(queue)))(
             *[_TO_EXT[p] for p in queue]
         )
@@ -897,7 +882,7 @@ class BlockfishBackend(Backend):
         rows = (ctypes.c_ushort * 40)(*game.rows)
         # blockfish's Snapshot protocol has no separate active piece: its
         # queue is [active] + previews (same convention as Cold Clear)
-        queue = [game.active.type, *game.queue[:5]]
+        queue = [game.active.type, *game.queue[:PREVIEW_COUNT]]
         queue_ch = (ctypes.c_ubyte * max(1, len(queue)))(*[_TO_BF[p] for p in queue])
         # hold crosses as its TRUE slot contents whenever the engine has the
         # feature — blockfish needs the piece to model future swaps, even

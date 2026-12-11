@@ -1,4 +1,4 @@
-"""180-degree rotation kicks (SRS+ table, as in Jstris/TETR.IO).
+"""180-degree rotation kicks (TETR.IO-style six-test table).
 
 The table is universal (same kicks for every piece; the official diagram
 illustrates with a T). Kick order matters and is pinned here:

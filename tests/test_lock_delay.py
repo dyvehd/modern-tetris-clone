@@ -2,8 +2,8 @@
 
 from conftest import make_game, place
 
-from tetris.engine.constants import PieceType
-from tetris.engine.game import Action, GameConfig
+from tetris.engine.constants import SPAWN_Y, PieceType
+from tetris.engine.game import Action
 
 
 def test_lock_after_500ms_on_floor():
@@ -91,3 +91,51 @@ def test_airborne_moves_do_not_consume_resets():
         game.tick([Action.RIGHT, Action.LEFT])
     assert game.move_resets == 0
     assert game.active is not None
+
+
+def test_soft_drop_points_count_only_actual_travel():
+    for factor in (5.0, float("inf")):
+        game = make_game(gravity_g=1.0, soft_drop_factor=factor)
+        place(game, PieceType.O, x=4, y=35)
+        game.tick([Action.SOFT_DROP])
+        game.tick([Action.SOFT_DROP])
+        assert game.active.y == 38 and game.score == 3
+
+
+def test_hard_drop_ends_tick_before_next_piece():
+    game = make_game(gravity_g=1.0, soft_drop_factor=float("inf"))
+    game.tick([Action.SOFT_DROP, Action.HARD_DROP, Action.HARD_DROP])
+    assert game.pieces_placed == 1
+    assert game.active.y == SPAWN_Y and game.gravity_accum == 0
+
+
+def test_exhausted_budget_ledge_cannot_refresh_lock():
+    game = make_game(max_move_resets=0, lock_delay_ms=50)
+    game.rows[39] = 1 << 3
+    place(game, PieceType.O, x=3, y=37)
+    game.tick()
+    game.tick([Action.RIGHT])  # airborne in zero gravity
+    game.tick([Action.LEFT])
+    assert game.lock_timer == 2
+    game.tick()
+    assert game.pieces_placed == 1
+
+
+def test_jstris_movement_limit_and_rotation_reset():
+    for rotate in (False, True):
+        game = make_game(jstris_lock=True, lock_delay_ms=500)
+        place(game, PieceType.T, x=3, y=38)
+        for i in range(299):
+            game.tick([Action.LEFT if i % 2 else Action.RIGHT])
+        assert game.pieces_placed == 0
+        game.tick([Action.ROT_CW if rotate else Action.LEFT])
+        assert game.pieces_placed == (0 if rotate else 1)
+
+
+def test_jstris_lifetime_caps_airborne_piece():
+    game = make_game(jstris_lock=True)
+    for _ in range(1199):
+        game.tick()
+    assert game.pieces_placed == 0
+    game.tick()
+    assert game.pieces_placed == 1 and game.rows[-1] and game.score == 0

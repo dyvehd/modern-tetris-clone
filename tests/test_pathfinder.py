@@ -5,10 +5,8 @@ The triangle test is the heart: for every placement the movegen enumerates
 (movegen x pathfinder x engine), a path must exist, replaying it through a
 0G ``Game`` (infinite SDF, so ``Action.SOFT_DROP`` is a sonic drop) must
 lock the piece exactly as predicted, and the engine's own spin detection
-at lock must match ``Placement.spin``. Movegen and pathfinder share their
-movement-graph code, so this cross-validates the AI layer against the
-engine's independent implementation of the same physics — the engine is
-the rule authority.
+at lock must match ``Placement.spin``. This checks the common movement
+graph against the actual engine's tick and lock behavior.
 """
 
 import math
@@ -44,12 +42,14 @@ MESSY_BOARD = art_rows(
 BOARDS = {"empty": art_rows(""), "tsd": TSD_BOARD, "messy": MESSY_BOARD}
 
 
-def _expected_lines(rows: list[int], placement: Placement) -> int:
-    """Rows the placement completes, by direct board arithmetic."""
+def _afterstate(rows: list[int], placement: Placement) -> tuple[list[int], int]:
+    """Independent cell-by-cell merge and row compaction."""
     merged = list(rows)
     for cx, cy in PIECE_CELLS[placement.piece][placement.rot]:
         merged[placement.y + cy] |= 1 << (placement.x + cx)
-    return sum(1 for r in merged if r == FULL_ROW)
+    kept = [row for row in merged if row != FULL_ROW]
+    lines = len(rows) - len(kept)
+    return [0] * lines + kept, lines
 
 
 def _assert_replay(rows: list[int], piece: PieceType, placement: Placement, path: list[Action]) -> None:
@@ -63,15 +63,13 @@ def _assert_replay(rows: list[int], piece: PieceType, placement: Placement, path
     assert game.pieces_placed == 1, (piece, placement, path)
     assert not game.over, (piece, placement, path)  # low boards: no lockout
 
-    lines = _expected_lines(rows, placement)
+    expected, lines = _afterstate(rows, placement)
+    assert game.rows == expected
+    assert game.events[0]["cells"] == placement.cells
+    assert game.events[0]["tspin"] == placement.spin
     ev = next((e for e in game.events if e["kind"] in ("clear", "tspin")), None)
     if lines == 0 and placement.spin == "none":
         assert ev is None, (placement, ev)
-        pre = {(i, x) for i, row in enumerate(rows) for x in range(10) if row >> x & 1}
-        post = {
-            (i, x) for i, row in enumerate(game.rows) for x in range(10) if row >> x & 1
-        }
-        assert post - pre == set(placement.cells), (placement, path)
         return
     assert ev is not None, (placement, path)
     if ev["kind"] == "tspin":
@@ -146,6 +144,13 @@ def test_unreachable_target_returns_none():
         cells=((35, 2), (35, 3), (36, 2), (36, 3)),
     )
     assert find_path(sealed, PieceType.O, bogus) is None
+
+
+def test_blocked_spawn_has_no_path_even_to_a_free_landing():
+    rows = BOARDS["empty"].copy()
+    target = enumerate_placements(rows, PieceType.O)[0]
+    rows[18] = 1 << 4
+    assert find_path(rows, PieceType.O, target) is None
 
 
 def test_tsd_path_is_spin_entry():

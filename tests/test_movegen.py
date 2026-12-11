@@ -119,11 +119,11 @@ def test_spin_class_mirrors_engine_rules():
     assert spin_class(rows, PieceType.T, 0, 3, 37, CLS_UPGRADE) == "full"
     rows[37] |= 1 << 5  # both top corners -> 4 total, front both filled
     assert spin_class(rows, PieceType.T, 0, 3, 37, CLS_ROT) == "full"
-    # upgrade kick wins even with under 3 corners
+    # A fifth kick can only upgrade a spin, never create one.
     rows[39] = 0
     rows[37] = 0
     assert spin_class(rows, PieceType.T, 0, 3, 37, CLS_ROT) == "none"
-    assert spin_class(rows, PieceType.T, 0, 3, 37, CLS_UPGRADE) == "full"
+    assert spin_class(rows, PieceType.T, 0, 3, 37, CLS_UPGRADE) == "none"
     # non-T pieces never spin
     rows[39] |= 0b101 << 3
     assert spin_class(rows, PieceType.J, 0, 3, 37, CLS_ROT) == "none"

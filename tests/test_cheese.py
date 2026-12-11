@@ -144,6 +144,45 @@ def test_reaching_the_goal_wins():
     assert game.cheese_on_board == 0
 
 
+def test_final_dig_precedes_blocked_next_spawn():
+    game = make_game(cheese_rows=1, goal_lines=1)
+    game.rows[-1] = FULL_ROW ^ 1
+    game.rows[17] = 1 << 4  # shifts into the next O's spawn on clear
+    game.queue[0] = PieceType.O
+    before = game.queue.copy()
+    place(game, PieceType.I, x=-2, y=18, rot=1)
+    hard_drop(game)
+    assert game.won and game.cheese_dug == game.pieces_placed == 1
+    assert game.queue == before and game.active is None
+    assert [e["kind"] for e in game.events] == ["lock", "clear", "finish"]
+
+
+def test_piece_and_hole_streams_do_not_depend_on_interleaving():
+    a = make_game(cheese_rows=9, goal_lines=18)
+    b = make_game(cheese_rows=9, goal_lines=100)
+    assert a.rows == b.rows
+    holes = [a._next_cheese_hole() for _ in range(30)]
+    pieces = [a._take_from_queue() for _ in range(70)]
+    assert pieces == [b._take_from_queue() for _ in range(70)]
+    assert holes == [b._next_cheese_hole() for _ in range(30)]
+    c = b.clone()
+    c.add_garbage(10)
+    assert [c._take_from_queue() for _ in range(21)] == [b._take_from_queue() for _ in range(21)]
+
+
+def test_incoming_garbage_is_not_race_progress():
+    game = make_game(cheese_rows=1, goal_lines=1, garbage_delay_ms=0)
+    game.add_garbage(1)
+    game.spawn_forced(PieceType.I)
+    hole = hole_of(game.rows[-1])
+    # Open a second gap in the cheese so the I reaches the incoming
+    # row without completing the cheese row as well.
+    game.rows[-2] = FULL_ROW ^ (1 << hole) ^ (1 << ((hole + 1) % FIELD_W))
+    game.active.x, game.active.rot = hole - 2, 1
+    hard_drop(game)
+    assert game.lines == 1 and game.cheese_dug == 0 and not game.over
+
+
 def test_clearing_your_own_stack_does_not_count_toward_the_goal():
     game = make_game(cheese_rows=9, goal_lines=10)
     place(game, PieceType.O, x=4, y=29)  # spawn first (no-op top-up)

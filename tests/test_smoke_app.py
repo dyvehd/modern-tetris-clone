@@ -14,26 +14,22 @@ from tetris.engine.env import Action, TetrisEnv  # noqa: E402
 
 def test_full_game_headless():
     env = TetrisEnv(seed=2024)
-    placed = 0
+    obs, _ = env.step(Action.NOOP)
     for piece_idx in range(300):
-        # steer each piece to a different column so the stack stays flat
-        target = piece_idx % 10
-        for _ in range(20):
-            piece = env.observe().piece
-            if piece is None:
-                break
-            x = piece[2]
-            if x < target:
-                env.step(Action.RIGHT)
-            elif x > target:
-                env.step(Action.LEFT)
-            else:
-                break
-        obs, _ = env.step(Action.HARD_DROP)
+        # Aim for the lowest flat landing, rather than pushing a piece
+        # against the right wall for 20 ticks at an unreachable origin.
+        _, rot, x, _ = obs.piece
+        _, target = max(
+            (y, col) for col, r, y in env.reachable_placements() if r == rot
+        )
+        for _ in range(abs(target - x)):
+            env.step(Action.RIGHT if target > x else Action.LEFT)
+        obs, info = env.step(Action.HARD_DROP)
+        assert obs.pieces_placed == piece_idx + 1
+        assert info["events"][0]["kind"] == "lock"
         if obs.over:
             break
-        placed = obs.pieces_placed
-    assert placed > 20  # the engine plays a full game without crashing
+    assert obs.pieces_placed > 20
 
 
 def test_sprint_goal_finishes_game():

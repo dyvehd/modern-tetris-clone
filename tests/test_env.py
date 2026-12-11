@@ -67,6 +67,31 @@ def test_observation_shape():
     assert obs.hold is None and obs.can_hold is True
 
 
+def test_reset_reuses_seed_and_respects_disabled_hold():
+    from tetris.engine.game import GameConfig
+
+    env = TetrisEnv(GameConfig(cheese_rows=9, hold_enabled=False), seed=12)
+    start = env.observe()
+    assert not start.can_hold
+    env.step(Action.HARD_DROP)
+    assert env.reset() == start
+    assert env.reset(seed=13) != start
+
+
+def test_landings_obey_blockout_and_o_noop():
+    rows = [0] * 40
+    assert reachable_placements(rows, PieceType.O) == [(x, 0, 38) for x in range(9)]
+    rows[19] = 1 << 4
+    assert reachable_placements(rows, PieceType.O) == []
+
+
+def test_floor_kick_is_a_reachable_landing():
+    env = TetrisEnv(seed=0)
+    env.game.spawn_forced(PieceType.T)
+    env.game.active.y = 38
+    assert (2, 1, 37) in env.reachable_placements()
+
+
 def test_reachable_placements_empty_board():
     rows = [0] * 40
     placements = reachable_placements(rows, PieceType.T)

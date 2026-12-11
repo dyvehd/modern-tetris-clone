@@ -134,3 +134,13 @@ def test_ihs_opt_in_initial_hold_at_spawn():
     assert game.hold_type is incoming
     assert game.active.type is after
     assert game.can_hold is False
+
+
+def test_ihs_available_after_manual_hold_and_lock():
+    game = make_game(ihs_enabled=True)
+    game.spawn_forced(PieceType.T)
+    game.tick([Action.HOLD])
+    incoming = game.queue[0]
+    hard_drop(game, frozenset({Btn.HOLD}))
+    assert game.active.type is PieceType.T
+    assert game.hold_type is incoming and not game.can_hold

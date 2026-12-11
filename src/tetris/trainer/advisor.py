@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import threading
 
+from ..engine.constants import PREVIEW_COUNT
 from ..engine.game import Action, Game
 from ..ai.movegen import enumerate_placements
 from .backends import Backend, BotAdvice, PlanStep, pin_best
@@ -37,7 +38,7 @@ def piece_token(game: Game) -> tuple:
         game.pieces_placed,
         game.active.type,
         tuple(game.rows),
-        tuple(game.queue[:6]),
+        tuple(game.queue[:PREVIEW_COUNT]),
         game.hold_type,
         game.can_hold,
         game.cheese_dug,
@@ -94,7 +95,9 @@ class Advisor:
                 )
                 if depth <= realized:
                     return
-            self._pending = (token, game.clone(), max(1, depth))
+            snapshot = game.clone()
+            del snapshot.queue[PREVIEW_COUNT:]
+            self._pending = (token, snapshot, max(1, depth))
             self._cv.notify_all()
 
     def advice_for(self, token: tuple) -> BotAdvice | None:
@@ -167,19 +170,16 @@ class Advisor:
                     plan = []
             with self._cv:
                 self._plan_steps = plan
-                self._plan_depth_claimed = min(depth, max(1, len(plan)))
+                self._plan_depth_claimed = depth  # a visibility boundary can shorten the plan
 
     def _compute_plan(
         self, snapshot: Game, advice: BotAdvice, depth: int
     ) -> list[PlanStep]:
         """Simulate the bot playing its own advice and record each
-        placement. A backend's own plan (Cold Clear) supplies its deeper
-        steps for free; everywhere else each step is one think on the
-        simulated successor game — an engine replay, so gravity, cheese
-        refill, bag and hold semantics are the engine's, never approximated.
-        Aborts when a newer decision is pending (the plan for it follows).
+        placement. Never look past the original previews or through a
+        refill with unknown holes. Abort if a newer decision is pending.
         """
-        target = min(depth, 6)
+        target = min(depth, PREVIEW_COUNT + 1)
         if target <= 1:
             return []
         steps = [PlanStep(advice.piece, tuple(sorted(advice.cells)), advice.hold)]
@@ -206,20 +206,23 @@ class Advisor:
                 if nxt is None:
                     return steps
                 step = PlanStep(nxt.piece, tuple(sorted(nxt.cells)), nxt.hold)
-            successor = self._successor(state, step)
-            if successor is None:
-                return steps
             steps.append(step)
-            state = successor
+            if rank + 1 < target:
+                state = self._successor(state, step)
+                if state is None:
+                    break
         return steps
 
     def _successor(self, state: Game, step: PlanStep) -> Game | None:
         """The engine state after the bot plays ``step`` on ``state``
         (navigate the simulated piece to the placement, hard-drop it)."""
-        from ..ai.movegen import Placement  # noqa: F401  (type clarity)
-
         s = state.clone()
         if s.active is None or s.over:
+            return None
+        known = min(len(s.queue), PREVIEW_COUNT)
+        if step.hold and s.hold_type is None:
+            known -= 1
+        if known < 1:
             return None
         actions: list[Action] = []
         if step.hold:
@@ -251,6 +254,8 @@ class Advisor:
         s.active.x = placement.x
         s.active.y = placement.y
         s.tick([Action.HARD_DROP])
-        if not s.over:
-            s.tick()  # spawn the next piece (gravity handled by the engine)
+        if s.over or s.active is None or any(e["kind"] == "garbage" for e in s.events):
+            return None
+        # _take_from_queue fills the internal buffer, not our planning horizon.
+        del s.queue[known - 1:]
         return s

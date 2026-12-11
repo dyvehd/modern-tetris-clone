@@ -6,6 +6,7 @@ from conftest import make_game
 
 from tetris.engine import board as B
 from tetris.engine.constants import EDITOR_GRAY, PIECE_CELLS, PieceType
+from tetris.engine.game import Action
 
 
 # ---------------------------------------------------------------- shapes
@@ -82,7 +83,6 @@ def test_edit_paint_and_erase():
 
 def test_edited_lines_clear_normally_and_styles_shift():
     from tetris.engine.constants import FULL_ROW
-    from tetris.engine.game import Action
 
     game = make_game()
     for x in range(9):  # gray row 39 with a col-9 shaft
@@ -127,8 +127,23 @@ def test_set_queue_replaces_and_offsets():
 
 def test_set_queue_empty_returns_to_random_bags():
     game = make_game()
-    before = list(game.queue)
+    for _ in range(4):
+        game._take_from_queue()  # leave a partially dealt bag
     game.set_queue([], bag_offset=0)
-    assert list(game.queue) != before or True  # refilled with a fresh bag
-    assert len(game.queue) >= 7
+    assert set(game.queue) == set(PieceType)
     assert game.bag_pos == 0
+
+
+def test_multi_clear_does_not_link_new_empty_rows():
+    game = make_game()
+    game.rows[-2:] = [0b1111001111] * 2
+    game.spawn_forced(PieceType.O)
+    game.tick([Action.HARD_DROP])
+    assert game.lines == 2
+    game.edit_paint(0, 4)
+    assert game.styles[1][4] == -1 and game.rows[1] == 0
+
+
+def test_oversize_ascii_is_bottom_aligned():
+    rows = B.from_ascii("#\n" + ".\n" * 39 + "....#")
+    assert rows == [0] * 39 + [16]

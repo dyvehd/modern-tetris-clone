@@ -71,3 +71,15 @@ def test_overflow_tops_out():
     game.add_garbage(2)
     game.spawn_forced(PieceType.Z)  # spawn applies due garbage -> overflow
     assert game.over
+
+
+def test_due_garbage_waits_for_combo_break():
+    game = make_game(garbage_delay_ms=0)
+    game.rows[-1] = FULL_ROW ^ 1
+    place(game, PieceType.I, x=-2, y=36, rot=1)
+    game.add_garbage(2)
+    hard_drop(game)
+    assert game.lines == 1 and game.rows[-1] == 1
+    assert len(game.garbage_queue[0].rows) == 2
+    hard_drop(game)
+    assert not game.garbage_queue and game.rows[-1].bit_count() == 9

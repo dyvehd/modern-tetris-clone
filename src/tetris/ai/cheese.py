@@ -16,12 +16,11 @@ Two application modes, chosen per run:
   lock, line clears, cheese refill and goal bookkeeping all run on the real
   input stream, and the result carries the per-piece input log for later
   humanized playback.
-- ``navigate=False`` — the piece is teleported to the target position and
-  hard-dropped (two ticks per piece). Line clears depend only on the merged
-  cells, so every cheese-relevant outcome (dug lines, refill, win) is
-  identical to the navigated run; only cosmetic spin labels are skipped
-  (locks are recorded as plain placements). The fast path for large batches
-  — weight tuning, RL rollouts.
+- ``navigate=False`` — after validating the same path, the piece is
+  teleported to the target position and hard-dropped. Line clears depend
+  only on the merged cells, so every cheese-relevant outcome (dug lines,
+  refill, win) is identical to the navigated run; only cosmetic spin
+  labels are skipped (locks are recorded as plain placements).
 
 The episode runs at 0G with infinite SDF, ARE 0 and a lock delay that never
 fires: timing is a non-factor by design, so pieces-per-dug-line — the
@@ -38,7 +37,7 @@ from dataclasses import dataclass
 from statistics import fmean, stdev
 
 from ..engine import board as B
-from ..engine.constants import FIELD_H, FIELD_W, PieceType
+from ..engine.constants import FIELD_H, FIELD_W, PREVIEW_COUNT, PieceType
 from ..engine.game import Action, Game, GameConfig
 from .movegen import Placement, enumerate_placements
 from .pathfinder import find_path
@@ -59,7 +58,7 @@ class CheeseEnv:
     messiness: float = 100.0  # hole-movement chance, % (Jstris cheese: 100)
     refill_on_clear: bool = False  # False = Jstris (a combo keeps the field down)
     hold_enabled: bool = True
-    previews: int = 5  # upcoming pieces the agent may see (queue[0] is next)
+    previews: int = PREVIEW_COUNT
     allow_180: bool = True
     piece_cap: int = 400  # placements before an unfinished episode is a failure
 
@@ -70,8 +69,8 @@ class CheeseEnv:
             raise ValueError("stack must be within 1..20")
         if not 0.0 <= self.messiness <= 100.0:
             raise ValueError("messiness must be within 0..100")
-        if self.previews < 1:
-            raise ValueError("previews must be >= 1")
+        if not 1 <= self.previews <= PREVIEW_COUNT:
+            raise ValueError(f"previews must be within 1..{PREVIEW_COUNT}")
         if self.piece_cap < 1:
             raise ValueError("piece_cap must be >= 1")
 
@@ -136,7 +135,7 @@ class Obs:
         """Placements of the piece a hold would bring out (empty when there
         is no piece to hold into)."""
         piece = self.hold_piece
-        if piece is None:
+        if not self.can_hold or piece is None:
             return []
         return enumerate_placements(list(self.rows), piece, allow_180=self.allow_180)
 
@@ -153,7 +152,7 @@ class Decision:
 
 @dataclass(frozen=True)
 class EpisodeResult:
-    seed: int
+    seed: int | None
     first_piece: PieceType
     won: bool
     pieces: int
@@ -172,14 +171,14 @@ def _observe(game: Game, env: CheeseEnv) -> Obs:
         active=active.type,
         hold=game.hold_type,
         can_hold=game.can_hold and game.cfg.hold_enabled,
-    queue=tuple(game.queue[: env.previews]),
-    cheese_on_board=game.cheese_on_board,
-    cheese_dug=game.cheese_dug,
-    goal=env.level,
-    pieces_placed=game.pieces_placed,
-    allow_180=env.allow_180,
-    stack=env.stack,
-)
+        queue=tuple(game.queue[:env.previews]),
+        cheese_on_board=game.cheese_on_board,
+        cheese_dug=game.cheese_dug,
+        goal=env.level,
+        pieces_placed=game.pieces_placed,
+        allow_180=env.allow_180,
+        stack=env.stack,
+    )
 
 
 def run_episode(agent, env: CheeseEnv, seed: int, *, navigate: bool = True) -> EpisodeResult:
@@ -206,12 +205,12 @@ def run_episode_from(game: Game, agent, env: CheeseEnv, *, navigate: bool = Fals
     Used by the round-2 value-label collection to force sibling moves
     and play out the rest (same stream, same refill behavior)."""
 
-    first_piece = game.queue[0]
-    return _run_loop(game, agent, env, seed=0, first_piece=first_piece, navigate=navigate)
+    first_piece = game.active.type if game.active is not None else game.queue[0]
+    return _run_loop(game, agent, env, seed=game.seed, first_piece=first_piece, navigate=navigate)
 
 
 def _run_loop(
-    game: Game, agent, env: CheeseEnv, seed: int, first_piece: PieceType,
+    game: Game, agent, env: CheeseEnv, seed: int | None, first_piece: PieceType,
     navigate: bool, inputs: list[list[Action]] | None = None,
 ) -> EpisodeResult:
     decisions: list[Decision] = []
@@ -246,22 +245,16 @@ def _run_loop(
 
         placement = decision.placement
         placed_before = game.pieces_placed
+        path = find_path(game.rows, piece, placement, allow_180=env.allow_180)
+        if path is None:
+            raise InvalidDecision(f"placement not reachable: {placement}")
         if navigate:
-            path = find_path(list(game.rows), piece, placement, allow_180=env.allow_180)
-            if path is None:
-                raise InvalidDecision(f"placement not reachable: {placement}")
             for action in path:
                 game.tick([action])
             assert game.pieces_placed == placed_before + 1, "path did not lock the piece"
             inputs.append([Action.HOLD, *path] if decision.hold else path)
         else:
             # fast path: teleport to the target rest and hard-drop it home.
-            # Validated as resting so a floating target can never silently
-            # diverge from the placement it claims to be.
-            if B.collides(game.rows, piece, placement.rot, placement.x, placement.y) or not B.collides(
-                game.rows, piece, placement.rot, placement.x, placement.y + 1
-            ):
-                raise InvalidDecision(f"placement is not a resting position: {placement}")
             active = game.active
             active.rot, active.x, active.y = placement.rot, placement.x, placement.y
             game.last_action = None  # plain arrival — no spin bookkeeping here
@@ -274,7 +267,7 @@ def _run_loop(
 
 
 def _episode_result(
-    game: Game, seed: int, first_piece: PieceType, reason: str,
+    game: Game, seed: int | None, first_piece: PieceType, reason: str,
     decisions: list[Decision], inputs: list[list[Action]] | None,
 ) -> EpisodeResult:
     return EpisodeResult(
@@ -392,14 +385,11 @@ def apply_placement(rows: list[int], placement: Placement) -> tuple[list[int], i
 def count_holes(rows: list[int]) -> int:
     """Empty cells with at least one filled cell above them in the same
     column (covered wells included)."""
+    covered = 0
     holes = 0
-    for x in range(FIELD_W):
-        seen = False
-        for i in range(FIELD_H):  # top -> bottom
-            if rows[i] >> x & 1:
-                seen = True
-            elif seen:
-                holes += 1
+    for row in rows:
+        covered |= row
+        holes += (covered ^ row).bit_count()
     return holes
 
 

@@ -16,14 +16,8 @@ algorithm: edges are uniform-cost, the state space is a few thousand
 (rot, x, y, arrival-class) nodes at most, and exhaustiveness matters —
 spin-in entries are only found by an order-complete search.
 
-Terminal states are any state whose hard-drop ghost equals the target
-position and whose arrival class yields the target's spin verdict. This
-covers all three ways a placement is entered: sonic-dropping onto the
-rest (spin "none"), rotating into a tucked slot and locking with a
-zero-distance hard drop (spin kept — ``_hard_drop`` preserves
-``last_action``), and rotating above the slot before the drop (class
-preserved through the sonic fall, since infinite-SDF soft drop is one
-``Action``).
+Terminal states drop onto the requested cells with the requested spin.
+A positive-distance hard drop cancels spin eligibility.
 
 A modern T-spin always ends rotation -> hard drop; paths for spin targets
 come out that way naturally because the terminal check requires the
@@ -35,7 +29,7 @@ from __future__ import annotations
 from collections import deque
 
 from ..engine import board as B
-from ..engine.constants import SPAWN_X, SPAWN_Y, PieceType
+from ..engine.constants import PIECE_CELLS, SPAWN_X, SPAWN_Y, PieceType
 from ..engine.game import Action
 from .movegen import CLS_PLAIN, Placement, spin_class, successors
 
@@ -47,6 +41,11 @@ def find_path(
     target is not reachable on ``rows`` (e.g. a hand-crafted placement
     inside a sealed pocket)."""
     assert target.piece is piece, "target placement is for a different piece"
+    if B.collides(rows, piece, 0, SPAWN_X[piece], SPAWN_Y) or not 0 <= target.rot < 4:
+        return None
+    cells = tuple(sorted((target.y + dy, target.x + dx) for dx, dy in PIECE_CELLS[piece][target.rot]))
+    if target.cells != cells:
+        return None
 
     start = (0, SPAWN_X[piece], SPAWN_Y, CLS_PLAIN)
     # node -> (parent node, action that produced this node); None for start
@@ -58,7 +57,8 @@ def find_path(
             return False
         if B.ghost_y(rows, piece, rot, x, y) != target.y:
             return False
-        return spin_class(rows, piece, rot, x, target.y, cls) == target.spin
+        arrival = cls if y == target.y else CLS_PLAIN
+        return spin_class(rows, piece, rot, x, target.y, arrival) == target.spin
 
     def enqueue(cur: tuple, nxt: tuple, action: Action, queue: deque) -> None:
         if nxt not in parents:

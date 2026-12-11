@@ -10,7 +10,7 @@ from .constants import ALL_PIECES, PieceType
 class SevenBag:
     """Deals pieces in shuffled bags of all seven tetrominoes.
 
-    Every window of 7 consecutive deals contains each piece exactly once.
+    Every disjoint bag of 7 deals contains each piece exactly once.
     Fully deterministic for a given seed; state is copyable for AI search.
     """
 
@@ -26,11 +26,9 @@ class SevenBag:
             self._rng.shuffle(self._bag)
         return self._bag.pop()
 
-    def random(self) -> float:
-        return self._rng.random()
-
-    def randrange(self, n: int) -> int:
-        return self._rng.randrange(n)
+    def discard_remainder(self) -> None:
+        """Start a fresh bag on the next deal after a queue edit."""
+        self._bag.clear()
 
     def peek(self, n: int) -> list[PieceType]:
         """Return the next ``n`` pieces without consuming them."""
