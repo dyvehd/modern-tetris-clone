@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from conftest import cheese_start
-from tetris.ai.bore import BoreAgent, _draw_mask, _LIBRARY
+from tetris.ai.bore import BoreAgent, _draw_mask, _LIBRARY, _search_queue
 from tetris.ai.cheese import CheeseEnv, _observe, run_episode, run_episode_from
 from tetris.engine.constants import PieceType
 from tetris.engine.game import Action, Game
@@ -61,6 +61,63 @@ def test_public_bag_boundary_and_edits():
     assert _draw_mask(obs) == all_pieces ^ (1 << obs.queue[-1])
     assert _draw_mask(replace(obs, queue=obs.queue[:-1])) == all_pieces
     assert _draw_mask(replace(obs, queue=())) == all_pieces
+
+
+def test_guaranteed_residue_ends_bag_without_reading_hidden_queue():
+    env = CheeseEnv(level=18)
+    game = Game(env.game_config(), seed=7)
+    game.tick()
+    obs = _observe(game, env)
+    visible = (obs.active, *obs.queue)
+    missing, = set(PieceType).difference(visible)
+    full = (1 << 7) - 1
+    for state in (obs, replace(obs, hold=missing, pieces_placed=6)):
+        queue, draws = _search_queue(state, True)
+        assert tuple(queue) == (*visible, missing)
+        assert draws == full
+        queue, draws = _search_queue(state, False)
+        assert tuple(queue) == visible
+        assert draws == 1 << missing
+    agent = BoreAgent()
+    decision = agent.decide(obs)
+    game.queue[5] = obs.active
+    assert agent.decide(_observe(game, env)) == decision
+    with pytest.raises(ValueError, match="five previews"):
+        agent.decide(replace(obs, queue=tuple(game.queue[:6])))
+
+
+def test_no_extension_on_ambiguous_or_unaligned_bags():
+    env = CheeseEnv(level=18)
+    game = Game(env.game_config(), seed=7)
+    game.tick()
+    obs = _observe(game, env)
+    for state in (replace(obs, queue=obs.queue[:-1]), replace(obs, can_hold=False),
+                  replace(obs, pieces_placed=1), replace(obs, queue=(obs.active,) * 5)):
+        queue, draws = _search_queue(state, True)
+        assert tuple(queue) == (state.active, *state.queue)
+        assert draws == _draw_mask(state)
+        assert draws.bit_count() > 1
+
+
+@pytest.mark.parametrize("size", [2, 3, 4])
+def test_residue_order_is_not_visible_to_the_agent(size):
+    env = CheeseEnv(level=18)
+    game = Game(env.game_config(), seed=7)
+    game.tick()
+    # Advance without holding until the previews end inside the next bag.
+    for i in range(8 - size):
+        game.active.x = (i % 3) * 3
+        game.tick([Action.HARD_DROP])
+    obs = _observe(game, env)
+    assert _draw_mask(obs).bit_count() == size
+    agent = BoreAgent(width=32, residue_limit=size)
+    move = agent.decide(obs)
+    # Only one hidden piece is normally buffered. Bring the rest of the
+    # bag into the engine queue and reverse the whole unseen suffix.
+    while len(game.queue) < env.previews + size:
+        game.queue.append(game.bag.next_piece())
+    game.queue[env.previews:] = reversed(game.queue[env.previews:])
+    assert agent.decide(_observe(game, env)) == move
 
 
 def test_single_preview_preserves_two_piece_finish():

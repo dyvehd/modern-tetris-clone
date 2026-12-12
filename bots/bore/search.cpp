@@ -29,6 +29,21 @@ struct State {
     float cost, history;
 };
 
+// Optional paired-board experiment. A positive depth records two states
+// without changing play. At depth zero the model adjusts beam priority.
+using Features = std::array<float, 24>;
+struct Sample {
+    Grid board;
+    int cheese, raised, cursor, hold;
+    float cost;
+    Features features;
+};
+struct Pruning {
+    int depth, ranks[2], captured;
+    Features weights;
+    Sample samples[2];
+};
+
 // Kick lists are in CW, CCW, half-turn order; O has no rotation edges.
 struct Rules {
     int spawn_y;
@@ -193,6 +208,10 @@ struct Search {
     int clean_suffix = H;
     int refill_holes = 0;
     float cutoff = std::numeric_limits<float>::infinity();
+    float *statistics = nullptr;
+    Pruning *pruning = nullptr;
+    bool adjust = false;
+    int residue_limit = 1;
     static constexpr float reserve[] = {1.f, .4f, .4f, -.5f, 0.f, .25f, 0.f};
 
     static bool order(const State &a, const State &b) {
@@ -323,6 +342,43 @@ struct Search {
              + weights[7] * std::max(0, height + s.cheese + s.raised - 16);
     }
 
+    Features features(const State &s, float value) const {
+        const int base = H - s.cheese;
+        const int hole = s.cheese ? full ^ s.board[base] : 0;
+        const int next = s.cheese > 1 ? full ^ s.board[base + 1] : 0;
+        const int low = base > s.top ? s.board[base - 1] : 0;
+        int seen = 0, buried = 0, holes = 0, sides = 0, blockers = 0, due = 0;
+        for (int y = s.top; y < base; ++y) {
+            int row = s.board[y];
+            buried += __builtin_popcount(seen & ~row);
+            seen |= row;
+            holes += __builtin_popcount(full ^ row);
+            sides += __builtin_popcount((row ^ (row >> 1)) & 511);
+            blockers += bool(row & hole);
+            if (row & hole) due += __builtin_popcount(full ^ row);
+        }
+        Features f{};
+        f[0] = value - 1.8f * s.cheese;
+        f[1] = s.cheese - 4;
+        f[2] = base - s.top;
+        f[3] = s.raised;
+        f[4] = buried;
+        f[5] = holes;
+        f[6] = sides;
+        f[7] = blockers;
+        f[8] = due;
+        f[9] = bool(hole & seen);
+        f[10] = bool(next & seen);
+        f[11] = __builtin_popcount(low);
+        f[12] = __builtin_popcount(seen);
+        f[13] = __builtin_popcount(low & ((hole << 1) | (hole >> 1)));
+        f[14] = bool(hole & 513);
+        f[15] = bool(next & ((hole << 1) | (hole >> 1)));
+        f[16] = (s.cheese + unseen <= 4) ? base - s.top : 0;
+        if (s.hold != empty) f[17 + s.hold] = 1.f;
+        return f;
+    }
+
     bool lock(const State &parent, const Shape &shape, int x, int y, State &s) const {
         if (y + shape.bottom < 20 + parent.raised) return false;
         s = parent;
@@ -367,6 +423,15 @@ struct Search {
         if (parent.cursor == 0) root_costs[root] = value;
         s.cost = value + weights[8] * parent.history;
         s.history = value + 0.5f * parent.history;
+        // Keep the correction out of history, one-ply annotations and
+        // the final shortlist. Only intermediate pruning changes.
+        if (adjust) {
+            if (s.cost > cutoff + 2.f) return;
+            const auto f = features(s, value);
+            float correction = 0;
+            for (size_t i = 0; i < f.size(); ++i) correction += f[i] * pruning->weights[i];
+            s.cost += std::clamp(correction, -2.f, 2.f);
+        }
         if (s.cost > cutoff) return;
         candidates.push_back(s);
         // Bound memory and avoid copying/sorting the whole next ply.
@@ -483,9 +548,70 @@ struct Search {
         return total / __builtin_popcount(draws);
     }
 
+    // After the visible beam the remaining bag fits in the preview window.
+    // Keep a small beam per order, sharing each prefix across its suffixes.
+    // The caller fixes the visible path before we see the second reveal.
+    float residue(const State *parents, int size, int piece, int remaining) const {
+        constexpr int capacity = 12;
+        State next[capacity];
+        int n = 0;
+        for (int i = 0; i < size; ++i) {
+            const auto &s = parents[i];
+            // Until the first hold, the last known piece is active and
+            // `piece` is the preview. Otherwise `piece` must spawn first.
+            const Piece &incoming = rules.pieces[s.cursor < count ? s.hold : piece];
+            if (!fits(s, incoming.shape[0], incoming.spawn, rules.spawn_y + s.raised)) continue;
+            Columns cols(s);
+            bool won = false;
+            auto play = [&](int active, int reserve_piece) {
+                rests(s, rules.pieces[active], rules.spawn_y + s.raised, cols,
+                      [&](const Shape &shape, int x, int y) {
+                    State child;
+                    if (won || !lock(s, shape, x, y, child)) return;
+                    if (!child.cheese && !unseen) {
+                        won = true;
+                        return;
+                    }
+                    child.hold = reserve_piece;
+                    if (active == piece) child.cursor = count;
+                    float value = evaluate(child);
+                    child.cost = value + weights[8] * s.history;
+                    if (n == capacity && child.cost >= next[n-1].cost) return;
+                    child.history = value + .5f * s.history;
+                    if (n < capacity) ++n;
+                    int j = n - 1;
+                    while (j && child.cost < next[j-1].cost) {
+                        next[j] = next[j-1];
+                        --j;
+                    }
+                    next[j] = child;
+                });
+            };
+            play(piece, s.hold);
+            if (!won && piece != s.hold) play(s.hold, piece);
+            if (won) return 0.f;
+        }
+        if (!n) return std::numeric_limits<float>::infinity();
+        if (remaining) {
+            float total = 0.f;
+            for (int q = remaining; q; q &= q - 1) {
+                int p = __builtin_ctz(q);
+                total += residue(next, n, p, remaining ^ (1 << p));
+            }
+            return 1.15f + total / __builtin_popcount(remaining);
+        }
+        // The next deal is from a fresh bag. Commit to a board before
+        // averaging the next two draws.
+        Branch cache;
+        const auto &s = next[0];
+        float future = followup(s, s.hold, 127, cache);
+        return 1.15f + .12f * s.cost + .88f * (future + 1.15f);
+    }
+
     int expected(int draws, int n_moves, int fallback) const {
         // After the next reveal we can change all but the first move.
         // Minimize per draw within each root, then average across draws.
+        const bool extend = residue_limit > 1 && __builtin_popcount(draws) <= residue_limit;
         size_t limit = std::min<size_t>(32, beam.size());
         if (std::all_of(beam.begin(), beam.begin() + limit,
                         [fallback](const State &s) { return s.root == fallback; }))
@@ -513,11 +639,18 @@ struct Search {
             Branch after_reserve;
             for (int p = 0; p < 7; ++p) {
                 if (!(draws & (1 << p))) continue;
-                Drop fresh = p == known ? visible : best_drop(s, p, cols);
-                Branch after_draw;
-                float value = fresh.wins ? -1.f :
-                    continuation(visible, fresh, known, p, draws, after_reserve,
-                                 p == known ? after_reserve : after_draw, .82f);
+                float value;
+                if (extend) {
+                    State start = s;
+                    start.hold = known;
+                    value = residue(&start, 1, p, draws ^ (1 << p));
+                } else {
+                    Drop fresh = p == known ? visible : best_drop(s, p, cols);
+                    Branch after_draw;
+                    value = fresh.wins ? -1.f :
+                        continuation(visible, fresh, known, p, draws, after_reserve,
+                                     p == known ? after_reserve : after_draw, .82f);
+                }
                 auto &loss = losses[s.root][p];
                 loss = std::min(loss, value + .12f * s.cost);
                 total += loss;
@@ -525,6 +658,25 @@ struct Search {
             if (total < best) {
                 best = total;
                 fallback = s.root;
+            }
+        }
+        // Only compare roots that actually reached the rollout shortlist.
+        // Earlier returns (including proven finishes) leave no challengers.
+        if (statistics && limit) {
+            for (size_t i = 0; i < limit; ++i) {
+                const auto &s = beam[i];
+                float *out = statistics + 4 * s.root;
+                if (out[0]++ != 0) continue;
+                out[1] = s.cost;
+                float low = std::numeric_limits<float>::infinity(), high = -low;
+                for (int q = draws; q; q &= q - 1) {
+                    float loss = losses[s.root][__builtin_ctz(q)];
+                    out[2] += loss;
+                    low = std::min(low, loss);
+                    high = std::max(high, loss);
+                }
+                out[2] /= __builtin_popcount(draws);
+                out[3] = high - low;
             }
         }
         return fallback;
@@ -570,12 +722,21 @@ struct Search {
                     beam.push_back(s);
                 }
             }
+            if (pruning && pruning->depth == depth && beam.size() >= 2) {
+                for (int i = 0; i < 2; ++i) {
+                    const State &s = beam[pruning->ranks[i] % beam.size()];
+                    pruning->samples[i] = {s.board, s.cheese, s.raised, s.cursor,
+                                           s.hold, s.cost, features(s, evaluate(s))};
+                }
+                pruning->captured = 1;
+            }
             // No descendant can change the action once all roots agree.
             if (std::all_of(beam.begin(), beam.end(), [best](const State &s) { return s.root == best; }))
                 return best;
             candidates.clear();
             cutoff = std::numeric_limits<float>::infinity();
             if (depth == horizon) return expected(draws, n_moves, best);
+            adjust = pruning && !pruning->depth && depth + 1 < horizon;
             for (const auto &s : beam) {
                 Columns cols(s);
                 expand(s, false, cols);
@@ -587,14 +748,18 @@ struct Search {
 };
 } // namespace
 
-extern "C" int bore_decide_move(const int8_t *rules, const Row *rows, const int8_t *queue,
+extern "C" int bore_search_residue(const int8_t *rules, const Row *rows, const int8_t *queue,
                                 int count, int hold, int hold_enabled, int cheese, int remaining,
                                 int stack, int refill, const int8_t *moves, int n_moves,
                                 int width, const float *weights, float *root_costs,
-                                int draws, int always_change_hole) {
+                                int draws, int always_change_hole, float *statistics,
+                                Pruning *pruning, int residue_limit) {
     try {
         Search search{Rules(rules), queue, count, remaining - cheese, stack, width,
                       bool(refill), bool(hold_enabled), {}, weights, {}, {}, -1, root_costs};
+        search.statistics = statistics;
+        search.pruning = pruning;
+        search.residue_limit = residue_limit;
         // At 100% messiness, exclude the bottom visible hole. If the
         // stack is empty there is no public anchor. Keep the distribution
         // fixed even when a simulated move clears the last visible row.

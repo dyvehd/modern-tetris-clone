@@ -105,6 +105,27 @@ Both versions used width 384 and replayed inputs. After selecting the cutoff, we
 
 The evidence supports a small gain on 100L, not a measurable gain on 18L. These are not the Blockfish seeds. To repeat the comparison, build each revision's native library alongside its matching Python binding (the native interface changed). Run the head-to-head command above separately for the previous Bore (`2cc4b91b24`) and the forecast version, using `--band 553000000 --episodes 256`. Compare the two `bore` columns by level and seed, not the differences against Blockfish.
 
+## Extending the beam with a guaranteed deal
+
+During the finish phase (at most two stacks remaining), if the current bag has exactly one unseen piece, Bore now includes that piece in its normal beam. The following three-draw rollout starts with a **fresh bag**, so the inferred piece can occur again but is no longer guaranteed. The five-preview input limit hasn't changed. Only the identity of the extra piece is exact; placement search is still pruned.
+
+In an initial test on band `680000000`, extending throughout the race saved 0.35 pieces on 18L but showed no clear gain on 100L, while adding about 5–6% CPU time. The table below compares **finish-only** extension with the forecast bot on independent band `689000000`, width 384, using the seed formula above. All races cleared.
+
+| Goal | Pairs | Before | Extended | Mean pieces saved (95% interval) | Fewer / same / more |
+|---|---:|---:|---:|---:|---:|
+| 18L | 512 | 32.21 | 32.07 | 0.14 (0.02–0.26) | 81 / 376 / 55 |
+| 100L | 256 | 189.32 | 189.21 | 0.11 (−0.01–0.23) | 18 / 227 / 11 |
+
+The short-race improvement replicated. The 100L result is inconclusive.
+
+### Conditional extensions for larger remainders
+
+`BoreAgent(residue_limit=2)` also explores both orders when two pieces remain. Limits `3` and `4` include all smaller remainders and explore up to six and 24 orders respectively, provided the remainder fits in the preview window. These are finish-phase experiments. The default remains `1`.
+
+The search shares the visible beam, then keeps up to 12 placements per order prefix for each shortlisted board. It averages the possible suffixes before selecting a visible plan for each first reveal, then averages the reveals **within each current move** before choosing that move. The orders are exhaustive; the placement search is not.
+
+On band `698000000` (384 paired 18L races, 192 paired 100L races), the two-piece extension cost 0.086 pieces on 18L and saved 0.141 on 100L. A second band `702000000` (512 and 256 pairs) found the opposite: 0.105 saved on 18L and 0.004 lost on 100L. Neither larger remainder showed a reliable gain when tested individually. Searching through four roughly doubled 18L search CPU time on the first band.
+
 ## Next experiments
 
 1. **Learn differences between moves.** From the same observation, play several alternatives against matched hypothetical futures. Train a small ranking model on their relative piece costs, keeping the current search as a baseline. Evaluate complete races, not just prediction error.
