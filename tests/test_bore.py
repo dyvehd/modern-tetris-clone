@@ -5,12 +5,15 @@ from dataclasses import replace
 import pytest
 
 from conftest import cheese_start
-from tetris.ai.bore import BoreAgent, StrataAgent, _draw_mask, _LIBRARY, _search_queue
+from tetris.ai.bore import (
+    BasaltAgent, BoreAgent, ChiselAgent, FlintAgent, StrataAgent, _draw_mask, _LIBRARY, _search_queue,
+)
 from tetris.ai.cheese import CheeseEnv, _observe, run_episode, run_episode_from
 from tetris.engine.constants import PieceType
 from tetris.engine.game import Action, Game
 
 pytestmark = pytest.mark.skipif(not _LIBRARY.exists(), reason="build bots/build/libbore.so first")
+AGENTS = [BoreAgent, StrataAgent, FlintAgent, ChiselAgent, BasaltAgent]
 
 
 def test_empty_hold_wins_immediately():
@@ -31,7 +34,7 @@ def test_two_piece_finish_and_input_replay():
     assert replay.decisions == direct.decisions
 
 
-@pytest.mark.parametrize("agent_type", [BoreAgent, StrataAgent])
+@pytest.mark.parametrize("agent_type", AGENTS)
 def test_hold_locked_and_queue_truncated(agent_type):
     env = CheeseEnv(level=18)
     game = Game(env.game_config(), seed=7)
@@ -64,9 +67,9 @@ def test_public_bag_boundary_and_edits():
     assert _draw_mask(replace(obs, queue=())) == all_pieces
 
 
-@pytest.mark.parametrize("agent_type", [BoreAgent, StrataAgent])
+@pytest.mark.parametrize("agent_type", AGENTS)
 def test_guaranteed_residue_ends_bag_without_reading_hidden_queue(agent_type):
-    env = CheeseEnv(level=18)
+    env = CheeseEnv(level=100)
     game = Game(env.game_config(), seed=7)
     game.tick()
     obs = _observe(game, env)
@@ -122,7 +125,7 @@ def test_residue_order_is_not_visible_to_the_agent(size):
     assert agent.decide(_observe(game, env)) == move
 
 
-@pytest.mark.parametrize("agent_type", [BoreAgent, StrataAgent])
+@pytest.mark.parametrize("agent_type", AGENTS)
 def test_single_preview_preserves_two_piece_finish(agent_type):
     env = CheeseEnv(level=2, previews=1)
     game = cheese_start(env, 35, 6, 9)
@@ -149,7 +152,7 @@ def test_refill_forecast_averages_only_possible_holes():
     assert cost(replace(env, level=1)) == pytest.approx(cost(replace(env, level=1, messiness=50.0)))
 
 
-@pytest.mark.parametrize("agent_type", [BoreAgent, StrataAgent])
+@pytest.mark.parametrize("agent_type", AGENTS)
 def test_no_hold_no_half_turn_and_immediate_refill(agent_type):
     env = CheeseEnv(level=4, stack=2, previews=2, refill_on_clear=True, hold_enabled=False, allow_180=False)
     result = run_episode(agent_type(width=32), env, 13, navigate=True)

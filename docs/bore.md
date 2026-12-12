@@ -186,6 +186,112 @@ The run used Python 3.12 and `ziglang==0.14.1` on arm64. The normal g++
 build also targets C++17. Compiler and platform can affect close search
 ties. The default opponent without `--opponent strata` remains Blockfish.
 
+## Flint
+
+Flint keeps Strata's public information, width-384 visible search and board
+evaluation. It changes how moves compete **after the previews run out**.
+In Strata, plans starting with one move can fill the shared beam before a
+different move has time to pay off. Flint takes the first four distinct
+opening moves in the ranked beam and keeps up to 48 positions for each.
+It searches six more placements at width 24 **per move**, using the same
+sampled pieces and holes for every move in a trial.
+
+At each depth, Flint compares the best surviving plan for each move. It
+uses 78% board cost and 22% history-adjusted cost. Finishing costs zero,
+with one piece of credit per subsequent depth. The loss relative to the
+best move is capped at four to limit the influence of a bad sample.
+The first depth has weight 1, rising by 0.24 per depth. The bot minimizes
+total weighted loss across depths and samples. Like Strata, it replans
+after each real lock; the samples are not extra previews.
+
+### Paired comparison with default Strata
+
+The independent beams saved 1.30 pieces on 96 development pairs at 100L.
+The table reports **only fresh confirmation races**. Both agents cleared
+every race through replayed inputs. Savings are Strata minus Flint; the
+intervals use paired standard errors and Student's t. [Per-seed counts](flint-match.csv).
+
+| Goal | Pairs | Strata | Flint | Mean pieces saved (95% interval) | Fewer / same / more |
+|---|---:|---:|---:|---:|---:|
+| 100L | 96 | 187.43 | 185.61 | 1.81 (0.51–3.12) | 47 / 12 / 37 |
+| 18L | 32 | 31.69 | 31.81 | −0.13 (−0.70–0.45) | 6 / 17 / 9 |
+
+The gain is on 100L, the primary distance. There is no clear effect on
+18L. This is not equal compute: including navigation and replay, Flint
+used 83.2 vs Strata's 51.0 CPU ms per piece on 100L, and 61.2 vs 37.6
+on 18L. With the same build as above, run:
+
+```sh
+python examples/bore_match.py --agent flint --opponent strata --band 989000000 --level 100 --episodes 96 --workers 4
+python examples/bore_match.py --agent flint --opponent strata --band 989000000 --level 18 --episodes 32 --workers 4
+```
+
+The runner reports Flint minus Strata, the opposite sign from savings.
+
+## Chisel: independent visible re-search
+
+Chisel is an experimental comparison, **not a replacement for Flint**.
+With more than 15 rows left and refills pending, it takes the top four
+openings from the shared visible beam and searches each again at half
+width. This gives an opening a chance to recover plans lost when two
+openings reached the same board. It then forecasts eight placements
+with up to 80 starting boards per opening. After four trials it keeps
+up to three openings, after eight trials up to two. Forecast width
+increases from 16 to 28 to 48 as the field narrows. A large lead
+can end the comparison early.
+
+On 16 fresh paired 100L races, both agents cleared every race through
+replayed inputs. Chisel averaged 186.31 pieces versus Flint's 185.25.
+Chisel used fewer pieces on five seeds, tied on two and used more on
+nine. The mean saving was **−1.06 pieces** (paired 95% Student t
+interval −3.95 to 1.83), at 111.7 versus 84.2 CPU ms per piece.
+This did not support a five-piece improvement.
+
+Rebuild the native library with the matching Python binding, then run:
+
+```sh
+python examples/bore_match.py --agent chisel --opponent flint --band 637000000 --level 100 --episodes 16 --workers 4
+```
+
+## Basalt: comparing two-move plans
+
+Basalt is an opt-in experiment. It keeps up to eight openings and four
+replies per opening from a width-768 visible beam. On the standard
+100L settings it forecasts ten more locks using sampled bags and holes,
+not extra previews. A shared search tracks which two-move plans reach
+each board. It prunes hypothetical positions taller than six player rows;
+the visible search still uses the full field.
+
+For 60% of the vote, trials with the same first sampled deal must agree
+on a reply. The other 40% can use the best reply per trial. In the last
+20 lines, sampling covers every possible ordered pair of next deals.
+A forecast that reaches the goal earns credit for finishing earlier.
+
+### Paired 100L results
+
+Both bots cleared all 64 races in the confirmation, replication and
+default panels through replayed inputs. Basalt saved **0.97 pieces**
+on average (paired 95% Student t interval **−0.51 to 2.45**), at 182.7
+versus Flint's 82.9 CPU ms per piece. These results do not establish
+that Basalt is stronger. [Per-seed counts](basalt-match.csv).
+
+| Panel | Band | Pairs | Flint | Basalt | Fewer / same / more for Basalt |
+|---|---:|---:|---:|---:|---:|
+| Confirmation | 914000000 | 20 | 184.35 | 183.30 | 12 / 0 / 8 |
+| Replication | 536000000 | 32 | 185.13 | 184.09 | 19 / 1 / 12 |
+| Default runner | 800000000 | 12 | 183.42 | 182.75 | 7 / 0 / 5 |
+| Development | 724000000 | 20 | 187.65 | 182.65 | 17 / 1 / 2 |
+| First published Flint seeds | 989000000 | 16 | 184.31 | 186.38 | 5 / 3 / 8 |
+
+The five-piece gain was on seeds used to tune the finish. The published
+Flint seeds were also used during experimentation. Neither panel enters
+the 64-pair estimate. To reproduce a panel, substitute its band and pair
+count below. The runner reports Basalt minus Flint, not savings.
+
+```sh
+python examples/bore_match.py --agent basalt --opponent flint --level 100 --band 536000000 --episodes 32 --workers 4
+```
+
 ## Next experiments
 
 1. **Learn differences between moves.** From the same observation, play several alternatives against matched hypothetical futures. Train a small ranking model on their relative piece costs, keeping the current search as a baseline. Evaluate complete races, not just prediction error.

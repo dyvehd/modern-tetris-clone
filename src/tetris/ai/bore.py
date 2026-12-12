@@ -91,7 +91,7 @@ class BoreAgent(BaseAgent):
     2–4 also search all possible orders of small bag remainders.
     """
 
-    _strata = False
+    _strategy = 0  # Native Strategy::Bore
 
     def __init__(self, width: int = 384, weights: tuple[float, ...] | None = None, *,
                  residue_limit: int = 1):
@@ -105,7 +105,7 @@ class BoreAgent(BaseAgent):
         self._weights = _Weights(*(weights if weights is not None else FINISH_WEIGHTS))
         self._cruise = _Weights(*CRUISE_WEIGHTS) if weights is None else self._weights
         self._pruning = None
-        self._search = C.CDLL(str(_LIBRARY)).bore_search_strata
+        self._search = C.CDLL(str(_LIBRARY)).bore_search_basalt
         byte_p = C.POINTER(C.c_int8)
         self._search.argtypes = [
             byte_p, C.POINTER(C.c_uint16), byte_p, *([C.c_int] * 7),
@@ -137,7 +137,7 @@ class BoreAgent(BaseAgent):
         if not moves:
             raise ValueError("No reachable placement")
         finish = remaining <= 2 * obs.stack
-        queue, draws = _search_queue(obs, finish or self._strata)
+        queue, draws = _search_queue(obs, finish or self._strategy != 0)
         targets = (C.c_int8 * (len(moves) * 4))(
             *(v for p, hold in moves for v in (hold, p.rot, p.x, p.y))
         )
@@ -153,7 +153,7 @@ class BoreAgent(BaseAgent):
             -1 if obs.hold is None else obs.hold, obs.hold_enabled, obs.cheese_on_board,
             remaining, obs.stack, obs.refill_on_clear, targets, len(moves), self.width, weights, costs,
             draws, obs.messiness == 100.0, stats, self._pruning,
-            min(self.residue_limit, len(obs.queue)) if finish else 1, self._strata,
+            min(self.residue_limit, len(obs.queue)) if finish else 1, self._strategy,
         )
         if index == -2:
             raise MemoryError("Bore beam allocation failed")
@@ -167,8 +167,38 @@ class BoreAgent(BaseAgent):
 class StrataAgent(BoreAgent):
     """Search stratified continuations of the public preview and garbage."""
 
-    _strata = True
+    _strategy = 1
 
     def __init__(self, width: int = 384):
         super().__init__(width)
         self.name = f"strata-{width}"
+
+
+class FlintAgent(BoreAgent):
+    """Compare first moves with independent beams on matched futures."""
+
+    _strategy = 2
+
+    def __init__(self, width: int = 384):
+        super().__init__(width)
+        self.name = f"flint-{width}"
+
+
+class ChiselAgent(BoreAgent):
+    """Recheck shortlisted openings independently before forecasting."""
+
+    _strategy = 3
+
+    def __init__(self, width: int = 384):
+        super().__init__(width)
+        self.name = f"chisel-{width}"
+
+
+class BasaltAgent(BoreAgent):
+    """Compare two-lock prefixes on matched, partially revealed futures."""
+
+    _strategy = 4
+
+    def __init__(self, width: int = 768):
+        super().__init__(width)
+        self.name = f"basalt-{width}"

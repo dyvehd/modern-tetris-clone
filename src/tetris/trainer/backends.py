@@ -990,12 +990,22 @@ class StrataBackend(BoreBackend):
         self._agent = StrataAgent()
 
 
+class FlintBackend(BoreBackend):
+    name = "flint"
+
+    def __init__(self):
+        from ..ai.bore import FlintAgent
+
+        self._agent = FlintAgent()
+
+
 # --- registry ------------------------------------------------------------------
 
 _BACKENDS: dict[str, type[Backend]] = {
     "cheese-beam": NativeBeamBackend,
     "bore": BoreBackend,
     "strata": StrataBackend,
+    "flint": FlintBackend,
     "misamino": MisaMinoBackend,
     "zetris": lambda: MisaMinoBackend(style="zetris"),
     "cold-clear": ColdClearBackend,
