@@ -1,0 +1,91 @@
+# Bore: beating Blockfish at cheese race with five previews
+
+Bore is a CPU search bot for a specific objective: **use as few pieces as possible to clear a fixed number of garbage rows**. It doesn't optimize speed, attack or score. Its main design choice is to plan for several possible next pieces without treating any of them as visible.
+
+This report describes `1f8a78a81f`. For the earlier learning experiments, see [Direction and preliminary results](ai-direction-and-results.md).
+
+## Result against Blockfish
+
+On 48 fresh paired seeds per distance, both bots cleared every race. Lower means are better. The last column counts games in which Bore used fewer, the same, or more pieces.
+
+| Goal | Bore mean | Blockfish mean | Mean pieces saved (95% interval) | Fewer / same / more |
+|---|---:|---:|---:|---:|
+| 18L | 31.79 | 33.83 | 2.04 (1.17–2.91) | 32 / 9 / 7 |
+| 100L | 190.38 | 201.79 | 11.42 (8.84–13.99) | 42 / 2 / 4 |
+
+[Per-seed piece counts](bore-match.csv) are from the same run. For each seed, subtract Bore's count from Blockfish's. The interval is the mean of those paired differences plus or minus 2.012 times their sample standard error (47 degrees of freedom). It describes sampling uncertainty for these settings, not performance against every version or search budget of Blockfish.
+
+**This compares piece efficiency, not equal compute.** Bore used a beam width of 384. Blockfish used a search limit of 50,000. Those numbers measure different things. Both played through this project's engine and bot adapters, not on the live Jstris service.
+
+## What the player knows
+
+The [episode harness](../src/tetris/ai/cheese.py) uses a nine-row garbage stack, 100% messiness, delayed refill, hold, 180° turns and five previews. With zero gravity and instant soft drop, the benchmark tests placement decisions rather than input speed. The harness converts each decision to a reachable input sequence and plays it through the engine. A failure costs 400 pieces.
+
+Both agents get the same starting seed for each pair. The engine uses separate piece and garbage streams, so causing a refill at a different time doesn't change the future piece sequence. Boards can still diverge immediately. Bore receives the public board, active piece, hold, previews, counters and rules. It gets neither the seed nor the hidden queue or future garbage holes.
+
+For example, at spawn the active piece and five previews show six members of the opening seven-bag. A player can deduce the seventh. After that, the bot counts deals using pieces placed, whether hold is occupied, and the visible pieces. Filling hold consumes an extra deal; swapping a full hold does not. If it cannot reconstruct the current bag suffix, or detects a duplicate in that suffix, it considers all seven pieces possible. This inference assumes normal bag alignment; a hand-edited queue can violate it.
+
+## How Bore picks a move
+
+### 1. Search reachable placements, not just vertical drops
+
+The [Python agent](../src/tetris/ai/bore.py) asks the engine for legal first placements, including hold. The [C++ search](../bots/bore/search.cpp) explores later moves using the engine's shapes and kick tables. It represents each column as bits, so one collision calculation tests all heights for a given orientation and horizontal position. If each position has at most one landing and the entry area is clear, direct drops suffice. Otherwise it explores shifts, kicks and drops to find tucks and spins.
+
+At each depth Bore keeps a limited set of promising boards. It merges equivalent states while accounting for hold, queue position, garbage remaining and refill displacement. Search can stop when all surviving plans start with the same move. The first winning depth reached is preferred; **beam pruning means this is not a proof of global optimality**.
+
+### 2. Estimate the work blocking the next digs
+
+A low, flat board isn't always cheap to dig. Suppose a player-built row covers the next garbage hole. Its gaps need urgent attention. If the same row covers only the fifth hole, the first four digs may help fill it. A tetromino that fills one garbage cell has up to three other cells available for that work.
+
+Bore estimates how much filler is due before each dig and how much can fit into those spare cells. It also estimates how many pieces are needed to fill disconnected pockets: four empty cells in separate pockets can cost more than four adjacent cells. These are heuristics, not exact bounds. Other terms cover buried gaps, wells, height, roughness, top-out risk and the value of the reserve. A discounted history term distinguishes paths that reach similar endpoints.
+
+With more than two stacks left, Bore uses weights tuned on paired games for sustained refills. At 18 or fewer lines under the default rules, it uses the short-race weights. As the goal approaches, leftover blocks matter less: the race ends when the last garbage row clears, not when the board is empty.
+
+### 3. Value a move before the next reveal
+
+The visible search normally leaves one known piece available, either in hold or at the end of the preview sequence. Bore checks whether that piece can finish the race. For up to 32 promising positions it also estimates the cost of **three successive unknown draws**.
+
+For each possible first draw, Bore compares using it with using the known piece. It commits to a placement before averaging over the next draw, removes drawn pieces from the hypothetical bag, and starts a fresh bag when needed. It discounts later estimates. When two branches play the same piece on the same board, they can share landing scores even if their reserves differ.
+
+The order of decisions matters. For a given first move, Bore takes the best available continuation **for each possible reveal**, then averages those costs. Only then does it compare first moves. This rewards flexibility without letting the bot change its first move after learning the draw. Later hypothetical placements use a greedy approximation, not an exhaustive game tree.
+
+Garbage uncertainty is handled differently. Bore accounts for how far a refill raises the field, but doesn't invent hole positions or credit clears of hidden rows. This is a limitation of the evaluation, especially in long races.
+
+## What the experiments established
+
+The following are development comparisons, separate from the Blockfish benchmark. Each row compares two versions on the same openings within that experiment. Do not subtract means across rows: the seed sets differ.
+
+| Change | Goal | Pairs | Before | After |
+|---|---|---:|---:|---:|
+| Use separate weights during sustained refills | 100L | 48 | 202.40 | 197.65 |
+| Replace visible-only scoring with two conditional draws | 18L | 64 | 34.14 | 32.80 |
+| Same change | 100L | 64 | 200.08 | 192.19 |
+| Three draws and width 384 instead of two draws and width 192 | 18L | 64 | 32.22 | 31.86 |
+| Same change | 100L | 64 | 192.16 | 190.22 |
+
+The largest measured improvement here came from modeling future draws. The last comparison changed depth and width together, so it cannot establish how much each contributed. Its short-race gain was small relative to sampling noise.
+
+Several alternatives did not earn a place in the current bot:
+
+- **Wider beams alone:** doubling or quadrupling width beyond 384 increased CPU time without a consistent improvement across both distances.
+- **Learned board evaluation:** small value networks trained on self-play sometimes improved a screening set but did not reliably win on fresh full-width races. Some aggressive mixtures produced failures. This is evidence against those mixtures, not against reinforcement learning in general.
+- **Learning from a wider search:** a model trained to retain ancestors of the wider beam's preferred path improved some ranking metrics. That did not translate into a clear reduction in pieces per race.
+- **Sharing credit across first moves:** rewarding several moves for reaching a common later board looked promising in screening but lost on independent 18L and 100L pairs.
+
+## Reproduce the head-to-head
+
+From the repository root on Linux, use the project Python environment, a C++17 compiler and Rust/Cargo. Bore alone needs no external bot sources; see the [standalone build](../README.md#bore-cpu-cheese-search). The [Blockfish shim](../bots/blockfish-shim/Cargo.toml) expects an upstream checkout in `tmp/blockfish`. The local upstream revision recorded for this experiment was `739953f9331b7648f269fc52cff5aae330108ccd`.
+
+```sh
+# With tmp/blockfish/blockfish-engine present:
+CARGO="$(command -v cargo)" bash bots/build_bots.sh
+python examples/bore_match.py --band 770000000 --episodes 48 --workers 6 > bore-match.jsonl
+```
+
+The [runner](../examples/bore_match.py) uses `band + 1000 * level + i` for `i` from 0 to 47. It writes each pair and a summary per distance. Its difference is **Bore minus Blockfish**, the opposite sign from pieces saved above. To compare a new candidate, keep this band for regression checks and choose a new band before testing for improvement. Report failures and paired uncertainty, not just the best mean across trials.
+
+## Next experiments
+
+1. **Model future garbage.** Compare the current height-only estimate with a small sample of possible refill holes conditioned on public messiness rules. Share samples across candidate moves and never read the engine's future holes. Measure 100L first.
+2. **Learn differences between moves.** From the same observation, play several alternatives against matched hypothetical futures. Train a small ranking model on their relative piece costs, keeping the current search as a baseline. Evaluate complete races, not just prediction error.
+3. **Separate search quality from compute.** Compare challengers both at their intended settings and at similar CPU time per decision. Keep a fresh paired confirmation set outside tuning.

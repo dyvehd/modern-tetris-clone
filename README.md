@@ -340,6 +340,9 @@ piece should lock); the harness navigates (movegen + pathfinder → inputs).
 
 ### Bore: CPU cheese search
 
+See [Bore: design, experiments and paired Blockfish results](docs/bore.md)
+for the search strategy, per-seed measurements and benchmark protocol.
+
 Build the standalone bot on Linux, then choose **bore** with F6 in the
 100L Cheese Trainer. No GPU, checkpoints, or external bot sources required:
 
