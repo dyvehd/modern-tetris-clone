@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -378,10 +379,22 @@ struct Search {
 
     // Score the best drop without assigning any value to the piece kept
     // in reserve. This lets every possible pairing reuse the same result.
-    struct Drop {
-        State board{};
+    struct Score {
         float cost = std::numeric_limits<float>::infinity();
         bool wins = false;
+    };
+    struct Drop : Score { State board{}; };
+
+    // A cache belongs to one board. All possible reserve choices on that
+    // board reuse the same drops. The final ply needs scores only.
+    struct Leaf {
+        int ready = 0;
+        Score drops[7];
+    };
+    struct Branch {
+        int ready = 0;
+        Drop drops[7];
+        Leaf after[7];
     };
 
     Drop best_drop(const State &s, int piece, const Columns &cols) const {
@@ -404,40 +417,47 @@ struct Search {
         return best;
     }
 
-    float keeping(const Drop &drop, int piece) const {
+    float keeping(const Score &drop, int piece) const {
         return drop.cost - weights[10] * reserve[piece];
     }
 
-    // Choose the drop before seeing any later draws. Only its remaining
-    // bag and reserve are carried forward into the next expectation.
-    template<int left>
-    float continuation(const Drop &known, const Drop &fresh, int held, int p, int draws) const {
+    // Commit to a drop before revealing another draw, then discount
+    // the resulting estimate back to this ply.
+    template<class Cache>
+    float continuation(const Drop &known, const Drop &fresh, int held, int p, int draws,
+                       Cache &after_known, Cache &after_fresh, float discount) const {
         float a = keeping(known, p), b = keeping(fresh, held);
-        if constexpr (left == 1) {
-            return std::min(a, b);
-        } else {
-            float value = std::min(a, b);
-            if (value == std::numeric_limits<float>::infinity()) return value;
-            int remaining = draws ^ (1 << p);
-            float future = followup<left - 1>(a < b ? known.board : fresh.board,
-                                              a < b ? p : held, remaining ? remaining : 127);
-            // Translate the future cost back one placement, discounting
-            // the more uncertain estimates farther from the visible queue.
-            constexpr float discount = left == 3 ? .82f : .75f;
-            return value + discount * (future + 1.15f - value);
-        }
+        float value = std::min(a, b);
+        if (value == std::numeric_limits<float>::infinity()) return value;
+        int remaining = draws ^ (1 << p);
+        float future = followup(a < b ? known.board : fresh.board, a < b ? p : held,
+                                remaining ? remaining : 127, a < b ? after_known : after_fresh);
+        return value + discount * (future + 1.15f - value);
     }
 
-    template<int left>
-    float followup(const State &s, int held, int draws) const {
-        Columns cols(s);
-        Drop known = best_drop(s, held, cols);
+    template<class Cache>
+    float followup(const State &s, int held, int draws, Cache &cache) const {
+        int missing = (draws | (1 << held)) & ~cache.ready;
+        if (missing) {
+            Columns cols(s);
+            cache.ready |= missing;
+            for (; missing; missing &= missing - 1) {
+                int p = __builtin_ctz(missing);
+                cache.drops[p] = best_drop(s, p, cols);
+            }
+        }
+        const auto &known = cache.drops[held];
         if (known.wins) return 0.f;
         float total = 0.f;
-        for (int p = 0; p < 7; ++p) {
-            if (!(draws & (1 << p))) continue;
-            Drop fresh = p == held ? known : best_drop(s, p, cols);
-            if (!fresh.wins) total += continuation<left>(known, fresh, held, p, draws);
+        for (int q = draws; q; q &= q - 1) {
+            int p = __builtin_ctz(q);
+            const auto &fresh = cache.drops[p];
+            if (fresh.wins) continue;
+            if constexpr (std::is_same_v<Cache, Leaf>)
+                total += std::min(keeping(known, p), keeping(fresh, held));
+            else
+                total += continuation(known, fresh, held, p, draws,
+                                      cache.after[held], cache.after[p], .75f);
         }
         return total / __builtin_popcount(draws);
     }
@@ -469,10 +489,14 @@ struct Search {
             if (visible.wins) return s.root;
             if (i >= limit) continue;
             float total = 0.f;
+            Branch after_reserve;
             for (int p = 0; p < 7; ++p) {
                 if (!(draws & (1 << p))) continue;
                 Drop fresh = p == known ? visible : best_drop(s, p, cols);
-                float value = fresh.wins ? -1.f : continuation<3>(visible, fresh, known, p, draws);
+                Branch after_draw;
+                float value = fresh.wins ? -1.f :
+                    continuation(visible, fresh, known, p, draws, after_reserve,
+                                 p == known ? after_reserve : after_draw, .82f);
                 auto &loss = losses[s.root][p];
                 loss = std::min(loss, value + .12f * s.cost);
                 total += loss;
