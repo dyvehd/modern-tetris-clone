@@ -353,7 +353,7 @@ and held pieces. It estimates how soon each player row must clear to
 expose upcoming holes, and how many pieces are needed to fill separated
 gaps. It tracks the height of future refills without guessing their hole
 columns or crediting unseen digs. Beyond the previews, it averages over
-the next two draws using public seven-bag counts, comparing each
+the next three draws using public seven-bag counts, comparing each
 draw with the known reserve. During sustained refills it uses weights
 tuned on paired games; within two stacks of the finish it switches to
 short-race weights. The trainer recommends the beam's move and ranks
@@ -363,7 +363,7 @@ With the Blockfish shim also built, `python examples/bore_match.py
 --workers 4 --episodes 12` plays paired 18L and 100L races through real
 inputs. The JSON lines report each seed and a summary per level. Negative
 mean differences favor Bore. Failures cost 400 pieces. This compares
-piece efficiency, not equal compute: Bore uses width 192; Blockfish uses
+piece efficiency, not equal compute: Bore uses width 384; Blockfish uses
 its default 50,000-node search.
 
 ### Episode API

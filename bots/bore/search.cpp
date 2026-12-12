@@ -408,7 +408,27 @@ struct Search {
         return drop.cost - weights[10] * reserve[piece];
     }
 
-    // The second draw is still unknown when choosing the first drop.
+    // Choose the drop before seeing any later draws. Only its remaining
+    // bag and reserve are carried forward into the next expectation.
+    template<int left>
+    float continuation(const Drop &known, const Drop &fresh, int held, int p, int draws) const {
+        float a = keeping(known, p), b = keeping(fresh, held);
+        if constexpr (left == 1) {
+            return std::min(a, b);
+        } else {
+            float value = std::min(a, b);
+            if (value == std::numeric_limits<float>::infinity()) return value;
+            int remaining = draws ^ (1 << p);
+            float future = followup<left - 1>(a < b ? known.board : fresh.board,
+                                              a < b ? p : held, remaining ? remaining : 127);
+            // Translate the future cost back one placement, discounting
+            // the more uncertain estimates farther from the visible queue.
+            constexpr float discount = left == 3 ? .82f : .75f;
+            return value + discount * (future + 1.15f - value);
+        }
+    }
+
+    template<int left>
     float followup(const State &s, int held, int draws) const {
         Columns cols(s);
         Drop known = best_drop(s, held, cols);
@@ -417,7 +437,7 @@ struct Search {
         for (int p = 0; p < 7; ++p) {
             if (!(draws & (1 << p))) continue;
             Drop fresh = p == held ? known : best_drop(s, p, cols);
-            if (!fresh.wins) total += std::min(keeping(known, p), keeping(fresh, held));
+            if (!fresh.wins) total += continuation<left>(known, fresh, held, p, draws);
         }
         return total / __builtin_popcount(draws);
     }
@@ -425,40 +445,36 @@ struct Search {
     int expected(int draws, int n_moves, int fallback) const {
         // After the next reveal we can change all but the first move.
         // Minimize per draw within each root, then average across draws.
-        std::vector<std::array<float, 7>> losses(n_moves);
+        size_t limit = std::min<size_t>(32, beam.size());
+        if (std::all_of(beam.begin(), beam.begin() + limit,
+                        [fallback](const State &s) { return s.root == fallback; }))
+            limit = 0;
+        if (!limit && unseen) return fallback;
+        std::vector<std::array<float, 7>> losses(limit ? n_moves : 0);
         for (auto &row : losses) row.fill(std::numeric_limits<float>::infinity());
         float best = std::numeric_limits<float>::infinity();
         for (size_t i = 0; i < beam.size(); ++i) {
             const State &s = beam[i];
+            // Beyond the rollout shortlist only a guaranteed finish can
+            // change the move. One piece cannot fill two consecutive
+            // single-cell garbage holes in different columns.
+            if (i >= limit) {
+                if (unseen) break;
+                if (s.cheese > 1 && H - s.cheese >= clean_suffix) continue;
+            }
             int known = s.cursor < count ? queue[s.cursor] : s.hold;
             if (known == empty || s.top < rules.spawn_y + s.raised + 2) continue;
-            // Bound the stochastic extension, but never miss a proven
-            // finish using the last visible piece anywhere in the beam.
-            if (i >= 32 && unseen) break;
             Columns cols(s);
             Drop visible = best_drop(s, known, cols);
             if (visible.wins) return s.root;
-            if (i >= 32) continue;
+            if (i >= limit) continue;
             float total = 0.f;
             for (int p = 0; p < 7; ++p) {
                 if (!(draws & (1 << p))) continue;
                 Drop fresh = p == known ? visible : best_drop(s, p, cols);
-                float value = -1.f; // win conditional on this draw
-                if (!fresh.wins) {
-                    bool use_known = keeping(visible, p) < keeping(fresh, known);
-                    const Drop &drop = use_known ? visible : fresh;
-                    int held = use_known ? p : known;
-                    int next = draws ^ (1 << p);
-                    value = keeping(drop, held);
-                    if (value < std::numeric_limits<float>::infinity()) {
-                        float future = followup(drop.board, held, next ? next : 127);
-                        // Compare costs at the same ply (about two cost
-                        // units per dig), discounting the less certain estimate.
-                        value += .6f * (future + 2.f - value);
-                    }
-                }
+                float value = fresh.wins ? -1.f : continuation<3>(visible, fresh, known, p, draws);
                 auto &loss = losses[s.root][p];
-                loss = std::min(loss, value + .1f * s.cost);
+                loss = std::min(loss, value + .12f * s.cost);
                 total += loss;
             }
             if (total < best) {
@@ -509,6 +525,9 @@ struct Search {
                     beam.push_back(s);
                 }
             }
+            // No descendant can change the action once all roots agree.
+            if (std::all_of(beam.begin(), beam.end(), [best](const State &s) { return s.root == best; }))
+                return best;
             candidates.clear();
             cutoff = std::numeric_limits<float>::infinity();
             if (depth == horizon) return expected(draws, n_moves, best);

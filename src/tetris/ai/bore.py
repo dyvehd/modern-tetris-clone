@@ -59,7 +59,7 @@ def _draw_mask(obs: Obs) -> int:
 class BoreAgent(BaseAgent):
     """Rank legal engine moves by estimated material needed to uncover the digs."""
 
-    def __init__(self, width: int = 192, weights: tuple[float, ...] | None = None):
+    def __init__(self, width: int = 384, weights: tuple[float, ...] | None = None):
         if not 1 <= width <= 65536 or (weights is not None and len(weights) != len(FINISH_WEIGHTS)):
             raise ValueError(f"Expected width 1..65536 and {len(FINISH_WEIGHTS)} weights")
         self.name = f"bore-{width}"
