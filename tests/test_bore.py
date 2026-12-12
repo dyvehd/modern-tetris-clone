@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from conftest import cheese_start
-from tetris.ai.bore import BoreAgent, _draw_mask, _LIBRARY, _search_queue
+from tetris.ai.bore import BoreAgent, StrataAgent, _draw_mask, _LIBRARY, _search_queue
 from tetris.ai.cheese import CheeseEnv, _observe, run_episode, run_episode_from
 from tetris.engine.constants import PieceType
 from tetris.engine.game import Action, Game
@@ -31,12 +31,13 @@ def test_two_piece_finish_and_input_replay():
     assert replay.decisions == direct.decisions
 
 
-def test_hold_locked_and_queue_truncated():
+@pytest.mark.parametrize("agent_type", [BoreAgent, StrataAgent])
+def test_hold_locked_and_queue_truncated(agent_type):
     env = CheeseEnv(level=18)
     game = Game(env.game_config(), seed=7)
     game.tick([Action.HOLD])
     obs = _observe(game, env)
-    agent = BoreAgent(width=8)
+    agent = agent_type(width=8)
     move = agent.decide(obs)
     assert not move.hold and move.placement.piece is obs.active
     game.queue[5] = PieceType((game.queue[5] + 1) % 7)
@@ -63,7 +64,8 @@ def test_public_bag_boundary_and_edits():
     assert _draw_mask(replace(obs, queue=())) == all_pieces
 
 
-def test_guaranteed_residue_ends_bag_without_reading_hidden_queue():
+@pytest.mark.parametrize("agent_type", [BoreAgent, StrataAgent])
+def test_guaranteed_residue_ends_bag_without_reading_hidden_queue(agent_type):
     env = CheeseEnv(level=18)
     game = Game(env.game_config(), seed=7)
     game.tick()
@@ -78,7 +80,7 @@ def test_guaranteed_residue_ends_bag_without_reading_hidden_queue():
         queue, draws = _search_queue(state, False)
         assert tuple(queue) == visible
         assert draws == 1 << missing
-    agent = BoreAgent()
+    agent = agent_type()
     decision = agent.decide(obs)
     game.queue[5] = obs.active
     assert agent.decide(_observe(game, env)) == decision
@@ -120,10 +122,11 @@ def test_residue_order_is_not_visible_to_the_agent(size):
     assert agent.decide(_observe(game, env)) == move
 
 
-def test_single_preview_preserves_two_piece_finish():
+@pytest.mark.parametrize("agent_type", [BoreAgent, StrataAgent])
+def test_single_preview_preserves_two_piece_finish(agent_type):
     env = CheeseEnv(level=2, previews=1)
     game = cheese_start(env, 35, 6, 9)
-    result = run_episode_from(game, BoreAgent(), env, navigate=True)
+    result = run_episode_from(game, agent_type(), env, navigate=True)
     assert result.won and result.pieces == 2
 
 
@@ -146,8 +149,9 @@ def test_refill_forecast_averages_only_possible_holes():
     assert cost(replace(env, level=1)) == pytest.approx(cost(replace(env, level=1, messiness=50.0)))
 
 
-def test_no_hold_no_half_turn_and_immediate_refill():
+@pytest.mark.parametrize("agent_type", [BoreAgent, StrataAgent])
+def test_no_hold_no_half_turn_and_immediate_refill(agent_type):
     env = CheeseEnv(level=4, stack=2, previews=2, refill_on_clear=True, hold_enabled=False, allow_180=False)
-    result = run_episode(BoreAgent(width=32), env, 13, navigate=True)
+    result = run_episode(agent_type(width=32), env, 13, navigate=True)
     assert result.won and result.dug == 4
     assert all(Action.HOLD not in p and Action.ROT_180 not in p for p in result.inputs)

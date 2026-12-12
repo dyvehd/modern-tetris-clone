@@ -126,6 +126,66 @@ The search shares the visible beam, then keeps up to 12 placements per order pre
 
 On band `698000000` (384 paired 18L races, 192 paired 100L races), the two-piece extension cost 0.086 pieces on 18L and saved 0.141 on 100L. A second band `702000000` (512 and 256 pairs) found the opposite: 0.105 saved on 18L and 0.004 lost on 100L. Neither larger remainder showed a reliable gain when tested individually. Searching through four roughly doubled 18L search CPU time on the first band.
 
+## Strata
+
+Strata uses the same public observations and reachable moves as Bore. It
+extends the visible search through a deducible last bag piece throughout the
+race. Both bots use width 384. The extra work comes mainly after the visible
+beam:
+
+- Keep up to 96 positions. Generate 12–15 hypothetical continuations so
+  each possible first draw occurs equally often. Sample subsequent pieces
+  without replacement until the bag resets. Sampling is deterministic and
+  independent of the game seed.
+- At 100% messiness, sample up to five future holes per continuation,
+  excluding the previous hole. All positions in that continuation get
+  the same holes. Pending rows stay inaccessible until the refill rule
+  brings them into play.
+- Search five more placements at width 40. At each depth, count the best
+  plan per first move, weighting it by `exp(best cost − plan cost)`.
+  A finish earns credit for the remaining depths plus a bonus. Choose the
+  first move with the most accumulated credit. This lets plans change
+  with new information, but is an approximation: a simulated plan can
+  exploit an entire sampled future that the player doesn't yet know.
+
+With more than seven rows left, Strata averages Bore's cost with a linear
+estimate of continuation cost. The latter is a rounded ridge fit on
+synthetic positions: sample states from a width-40 beam on random bags
+and nonrepeating garbage holes, search six more locks, and predict the
+best resulting board's cruise cost relative to starting garbage depth.
+The fit used 105,008 examples after reserving 5,000 for prediction checks.
+It distinguishes a blocker on the bottom player row from one higher up,
+and a deep well with an I in hold from one without. The coefficients are
+built in; there is no model download or training step to play.
+
+### Paired comparison with default Bore
+
+100L was the primary distance. On 64 held-out pairs per distance both
+bots cleared every race through replayed inputs. All 128 Bore piece
+counts also matched a separate run of the unmodified library.
+[Per-seed results](strata-match.csv). Savings are Bore minus Strata;
+intervals use the paired standard error and Student's t with 63 degrees
+of freedom. Fewer / same / more refers to Strata's piece count.
+
+| Goal | Bore | Strata | Mean pieces saved (95% interval) | Fewer / same / more |
+|---|---:|---:|---:|---:|
+| 100L | 189.83 | 186.47 | 3.36 (1.28–5.44) | 38 / 3 / 23 |
+| 18L | 32.23 | 31.69 | 0.55 (0.04–1.05) | 25 / 24 / 15 |
+
+This is not an equal-time comparison. Including navigation and replay,
+CPU milliseconds per piece were 23.1 vs 51.4 on 100L and 21.1 vs 38.3 on
+18L (Bore vs Strata). To reproduce on Linux with the project environment:
+
+```sh
+mkdir -p bots/build
+python -m ziglang c++ -std=c++17 -O3 -march=native -fPIC -shared bots/bore/search.cpp -o bots/build/libbore.so
+python examples/bore_match.py --opponent strata --band 842000000 --episodes 64 --workers 4
+```
+
+The run used Python 3.12 and `ziglang==0.14.1` on arm64. The normal g++
+build also targets C++17. Compiler and platform can affect close search
+ties. The default opponent without `--opponent strata` remains Blockfish.
+
 ## Next experiments
 
 1. **Learn differences between moves.** From the same observation, play several alternatives against matched hypothetical futures. Train a small ranking model on their relative piece costs, keeping the current search as a baseline. Evaluate complete races, not just prediction error.

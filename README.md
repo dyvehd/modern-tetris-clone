@@ -95,7 +95,7 @@ placement protocol every learner uses).
   current one. A dotted shadow means "hold first".
 - **Model picker** — F6 cycles the backend: `cheese-beam` (this repo's
   corrected beam20x4, the cheese specialist — pure Python, always
-  available), `bore` (CPU cheese search, build below),
+  available), `bore` and `strata` (CPU cheese searches, build below),
   `fusion` (MochBot, heuristic beam, no model file),
   `cold-clear` (MinusKelvin's Cold Clear), `misamino` (the classic
   MisaMino core), `zetris` (MisaMino configured with Zetris's stock
@@ -338,12 +338,12 @@ built and measured on — **the position-prediction / navigation decoupling
 made literal**: an agent predicts *placements* (where the current — or held —
 piece should lock); the harness navigates (movegen + pathfinder → inputs).
 
-### Bore: CPU cheese search
+### Bore and Strata: CPU cheese search
 
 See [Bore: design, experiments and paired Blockfish results](docs/bore.md)
 for the search strategy, per-seed measurements and benchmark protocol.
 
-Build the standalone bot on Linux, then choose **bore** with F6 in the
+Build both bots on Linux, then choose **bore** or **strata** with F6 in the
 100L Cheese Trainer. No GPU, checkpoints, or external bot sources required:
 
 ```sh
@@ -362,6 +362,11 @@ comparing each draw with the known reserve. During sustained refills it uses wei
 tuned on paired games; within two stacks of the finish it switches to
 short-race weights. The trainer recommends the beam's move and ranks
 alternatives by their one-placement costs.
+
+`tetris.ai.bore.StrataAgent` extends that beam with sampled seven-bag
+orders and garbage refills. On 64 paired 100L races it used 3.36 fewer
+pieces on average than default Bore, at about 2.2 times the CPU time per
+piece. See [Strata results and reproduction](docs/bore.md#strata).
 
 With the Blockfish shim also built, `python examples/bore_match.py
 --workers 4 --episodes 12` plays paired 18L and 100L races through real

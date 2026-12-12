@@ -981,11 +981,21 @@ class BoreBackend(Backend):
         return pin_best(BotAdvice(p.piece, decision.hold, p.cells, tuple(candidates), elapsed))
 
 
+class StrataBackend(BoreBackend):
+    name = "strata"
+
+    def __init__(self):
+        from ..ai.bore import StrataAgent
+
+        self._agent = StrataAgent()
+
+
 # --- registry ------------------------------------------------------------------
 
 _BACKENDS: dict[str, type[Backend]] = {
     "cheese-beam": NativeBeamBackend,
     "bore": BoreBackend,
+    "strata": StrataBackend,
     "misamino": MisaMinoBackend,
     "zetris": lambda: MisaMinoBackend(style="zetris"),
     "cold-clear": ColdClearBackend,

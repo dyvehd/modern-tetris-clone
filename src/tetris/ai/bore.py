@@ -91,6 +91,8 @@ class BoreAgent(BaseAgent):
     2–4 also search all possible orders of small bag remainders.
     """
 
+    _strata = False
+
     def __init__(self, width: int = 384, weights: tuple[float, ...] | None = None, *,
                  residue_limit: int = 1):
         if residue_limit not in (1, 2, 3, 4):
@@ -103,12 +105,12 @@ class BoreAgent(BaseAgent):
         self._weights = _Weights(*(weights if weights is not None else FINISH_WEIGHTS))
         self._cruise = _Weights(*CRUISE_WEIGHTS) if weights is None else self._weights
         self._pruning = None
-        self._search = C.CDLL(str(_LIBRARY)).bore_search_residue
+        self._search = C.CDLL(str(_LIBRARY)).bore_search_strata
         byte_p = C.POINTER(C.c_int8)
         self._search.argtypes = [
             byte_p, C.POINTER(C.c_uint16), byte_p, *([C.c_int] * 7),
             byte_p, C.c_int, C.c_int, C.POINTER(C.c_float), C.POINTER(C.c_float), C.c_int, C.c_int,
-            C.POINTER(C.c_float), C.POINTER(_Pruning), C.c_int,
+            C.POINTER(C.c_float), C.POINTER(_Pruning), C.c_int, C.c_int,
         ]
         self._search.restype = C.c_int
 
@@ -135,7 +137,7 @@ class BoreAgent(BaseAgent):
         if not moves:
             raise ValueError("No reachable placement")
         finish = remaining <= 2 * obs.stack
-        queue, draws = _search_queue(obs, finish)
+        queue, draws = _search_queue(obs, finish or self._strata)
         targets = (C.c_int8 * (len(moves) * 4))(
             *(v for p, hold in moves for v in (hold, p.rot, p.x, p.y))
         )
@@ -151,7 +153,7 @@ class BoreAgent(BaseAgent):
             -1 if obs.hold is None else obs.hold, obs.hold_enabled, obs.cheese_on_board,
             remaining, obs.stack, obs.refill_on_clear, targets, len(moves), self.width, weights, costs,
             draws, obs.messiness == 100.0, stats, self._pruning,
-            min(self.residue_limit, len(obs.queue)) if finish else 1,
+            min(self.residue_limit, len(obs.queue)) if finish else 1, self._strata,
         )
         if index == -2:
             raise MemoryError("Bore beam allocation failed")
@@ -160,3 +162,13 @@ class BoreAgent(BaseAgent):
         # When every root placement tops out, still play a legal move.
         placement, hold = moves[max(0, index)]
         return Decision(placement, hold), moves, costs
+
+
+class StrataAgent(BoreAgent):
+    """Search stratified continuations of the public preview and garbage."""
+
+    _strata = True
+
+    def __init__(self, width: int = 384):
+        super().__init__(width)
+        self.name = f"strata-{width}"

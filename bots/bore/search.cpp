@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cmath>
 #include <limits>
 #include <type_traits>
 #include <vector>
@@ -98,8 +99,11 @@ struct Columns {
     uint64_t occupied[W];
 
     explicit Columns(const State &s) {
+        // Negative displacement in a forecast means the bottom rows are
+        // still waiting for a refill. They are solid until then.
+        const int floor = H + std::min(0, s.raised);
         std::fill_n(occupied, W, ~uint64_t(0) << (s.top + 2));
-        for (int y = s.top; y < H; ++y) {
+        for (int y = s.top; y < floor; ++y) {
             // Garbage is dense: toggle gaps rather than filled cells.
             for (int gaps = full ^ s.board[y]; gaps; gaps &= gaps - 1)
                 occupied[__builtin_ctz(gaps)] ^= uint64_t(1) << (y + 2);
@@ -115,7 +119,7 @@ void rests(const State &s, const Piece &p, int spawn, const Columns &cols, Visit
     for (int r = 0; r < (p.rotations ? 4 : 1); ++r) {
         const Shape &shape = p.shape[r];
         uint64_t heights = (uint64_t(1) << (H + 2 - shape.bottom))
-                         - (uint64_t(1) << (s.raised + 2 - shape.top));
+                         - (uint64_t(1) << (std::max(0, s.raised) + 2 - shape.top));
         for (int x = -shape.left; x + shape.right < W; ++x) {
             uint64_t blocked = 0;
             for (auto [dx, dy] : shape.cells) blocked |= cols.occupied[x + dx] >> dy;
@@ -212,6 +216,8 @@ struct Search {
     Pruning *pruning = nullptr;
     bool adjust = false;
     int residue_limit = 1;
+    bool strata = false;
+    std::vector<int> slots{};
     static constexpr float reserve[] = {1.f, .4f, .4f, -.5f, 0.f, .25f, 0.f};
 
     static bool order(const State &a, const State &b) {
@@ -294,12 +300,22 @@ struct Search {
     }
 
     float evaluate(const State &s) const {
+        // The fitted continuation value targets sustained digging. In
+        // the last few rows the leftover board no longer matters.
+        return strata && s.cheese + unseen > 7 ? score<true>(s) : score<false>(s);
+    }
+
+    template<bool blend>
+    float score(const State &s) const {
         // Clearing one garbage hole leaves up to three cells to pay for
         // player rows. A row covering hole k must be dealt with before that
         // dig. Estimate how many filler cells cannot be paid for in time.
         int due[H + 1]{};
         int gaps = 0, buried = 0, jagged = 0, wells = 0, shaft = 0;
-        int last = s.cheese ? full ^ s.board[H - s.cheese] : 0;
+        int hole = s.cheese ? full ^ s.board[H - s.cheese] : 0;
+        int last = hole;
+        int seen = 0, cross = 0, vacancies = 0, singles = 0, doubles = 0;
+        int urgent = 0, second = 0;
         int fragments = 0;
         int base = H - s.cheese;
         for (int y = base - 1; y >= s.top; --y) {
@@ -321,6 +337,15 @@ struct Search {
             gaps |= full ^ row;
             int narrow = ((row << 1) | 1) & ((row >> 1) | 512) & ~row;
             wells += __builtin_popcount(narrow & last & shaft);
+            if constexpr (blend) {
+                if (y != base - 1) seen |= row;
+                cross += bool(under);
+                vacancies += cells;
+                singles += __builtin_popcount(narrow);
+                doubles += __builtin_popcount(narrow & last);
+                if (row & hole) urgent += cells;
+                else if (deadline[s.cheese][row] == 1) ++second;
+            }
             shaft = last;
             last = narrow;
             jagged += __builtin_popcount((row ^ (row >> 1)) & 511);
@@ -336,10 +361,39 @@ struct Search {
         // The unplayed piece is still available after the preview runs
         // out. I can service deep shafts; O cannot dig a single-cell hole.
         float option = s.hold == empty ? 0.f : reserve[s.hold];
-        return weights[9] * packing(s) + weights[0] * s.cheese + weights[1] * debt + weights[2] * buried
+        float packed = packing(s);
+        float cost = weights[9] * packed + weights[0] * s.cheese + weights[1] * debt + weights[2] * buried
              + weights[3] * height * runway + weights[4] * jagged * runway
              + weights[5] * wells + weights[6] * fragments - weights[10] * option
              + weights[7] * std::max(0, height + s.cheese + s.raised - 16);
+        if constexpr (!blend) return cost;
+
+        // Ridge fit to six-lock beam continuations. A blocker in the
+        // lowest player row often forces a clear before the first dig.
+        // An I in reserve offsets the cost of a two-cell shaft.
+        int next = s.cheese > 1 ? full ^ s.board[base + 1] : 0;
+        int low = height ? s.board[base - 1] : 0;
+        bool deep = seen & hole;
+        seen |= low;
+        int roof = 0, covered = 0;
+        for (int y = s.top; y < base; ++y) {
+            roof |= s.board[y];
+            covered += __builtin_popcount(roof & ~s.board[y]);
+        }
+        constexpr float held[] = {-.104f, -.246f, -.317f, .36f, .285f, -.216f, .237f};
+        int adjacent = (hole << 1) | (hole >> 1);
+        float future = 1.667f * s.cheese + .325f * packed
+             + .054f * vacancies - .573f * height + .192f * jagged
+             + .473f * cross + .14f * covered + .16f * __builtin_popcount(seen)
+             + .34f * singles + .168f * doubles + .039f * urgent + .22f * second
+             + 1.196f * bool(low & hole) + .225f * deep
+             - .101f * __builtin_popcount(low) - .08f * __builtin_popcount(low & adjacent)
+             + .199f * bool(next & adjacent)
+             + .201f * (s.cheese > 2 && (full ^ s.board[base + 2]) == hole)
+             + (s.hold == empty ? 0.f : held[s.hold]) - .538f * (s.hold == 0 && doubles)
+             - .108f * (!(seen & hole) && s.hold != 3)
+             + std::max(0, H - s.top + s.raised - 16);
+        return .5f * (cost + future);
     }
 
     Features features(const State &s, float value) const {
@@ -682,6 +736,143 @@ struct Search {
         return fallback;
     }
 
+    void select_beam() {
+        // Keep the best history for each transposition, including hold.
+        size_t limit = std::min(candidates.size(), size_t(width) * 2);
+        if (limit < candidates.size())
+            std::nth_element(candidates.begin(), candidates.begin() + limit, candidates.end(), order);
+        std::sort(candidates.begin(), candidates.begin() + limit, order);
+        beam.clear();
+        slots.assign(4 * width, -1);
+        for (size_t i = 0; i < limit && int(beam.size()) < width; ++i) {
+            const State &s = candidates[i];
+            uint32_t h = (s.hold + 1) * 31 + s.cursor;
+            for (int j = s.top; j < H - s.cheese; ++j) h = h * 16777619u ^ s.board[j];
+            size_t pos = h % slots.size();
+            while (slots[pos] >= 0) {
+                const auto &b = beam[slots[pos]];
+                if (s.hold == b.hold && s.cursor == b.cursor && s.cheese == b.cheese &&
+                    s.raised == b.raised && s.board == b.board) break;
+                pos = (pos + 1) % slots.size();
+            }
+            if (slots[pos] < 0) {
+                slots[pos] = int(beam.size());
+                beam.push_back(s);
+            }
+        }
+        candidates.clear();
+        cutoff = std::numeric_limits<float>::infinity();
+    }
+
+    // Run a small joint beam for each hypothetical continuation. Only the
+    // first move is shared across worlds. Within a world we can replan the
+    // whole visible prefix by choosing a different state from the shortlist.
+    int forecast(const State &start, int draws, int n_moves, int fallback) {
+        if (!unseen) {
+            for (const auto &s : beam) {
+                if (s.cheese > 1 && H - s.cheese >= clean_suffix) continue;
+                int known = s.cursor < count ? queue[s.cursor] : s.hold;
+                if (best_drop(s, known, Columns(s)).wins) return s.root;
+            }
+        }
+        constexpr int depth = 5;
+        std::vector<State> tips;
+        tips.swap(beam);
+        const int initial_holes = refill_holes;
+        const int extra = refill_holes ? std::min(depth, unseen) : 0;
+        unseen -= extra;
+        const int choices = __builtin_popcount(draws);
+        const int trials = (12 + choices - 1) / choices * choices;
+        std::vector<float> votes(n_moves);
+        std::vector<int> counted(n_moves);
+        uint32_t random = 0x8a5cd789u;
+        auto pick = [&](int mask) {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            int index = random % __builtin_popcount(mask);
+            while (index--) mask &= mask - 1;
+            return __builtin_ctz(mask);
+        };
+        int first = draws;
+        int8_t future[depth + 1];
+        const auto *visible = queue;
+        const int visible_count = count;
+        queue = future;
+        count = depth + 1;
+        width = 40;
+        for (int t = 0; t < trials; ++t) {
+            // Stratify the first deal exactly; sample the rest without
+            // replacement. Index zero is reserved for the visible prefix.
+            if (!first) first = draws;
+            future[1] = pick(first);
+            first ^= 1 << future[1];
+            int bag = draws ^ (1 << future[1]);
+            for (int i = 2; i <= depth; ++i) {
+                if (!bag) bag = 127;
+                future[i] = pick(bag);
+                bag ^= 1 << future[i];
+            }
+            // Bottom-align the same hypothetical holes under every tip.
+            // Subtract their height from displacement, preserving spawn
+            // and refill timing, including combos that defer the refill.
+            State world{};
+            world.cheese = start.cheese + extra;
+            if (extra) {
+                std::copy_n(start.board.end() - start.cheese, start.cheese,
+                            world.board.end() - world.cheese);
+                int mask = initial_holes;
+                for (int i = H - extra; i < H; ++i)
+                    world.board[i] = mask = full ^ (1 << pick(mask));
+                refill_holes = unseen ? mask : 0;
+                prepare(world);
+            }
+            beam.clear();
+            for (const auto &tip : tips) {
+                if (beam.size() >= 96) break;
+                if (tip.top < extra) continue;
+                State s = tip;
+                if (extra) {
+                    s.top -= extra;
+                    s.raised -= extra;
+                    s.cheese += extra;
+                    std::copy(tip.board.begin() + tip.top, tip.board.end(), s.board.begin() + s.top);
+                    std::copy_n(world.board.end() - extra, extra, s.board.end() - extra);
+                }
+                if (s.cursor < visible_count) s.hold = visible[s.cursor];
+                s.cursor = 1;
+                s.history = 0;
+                beam.push_back(s);
+            }
+            win = -1;
+            for (int d = 1; d <= depth; ++d) {
+                for (const auto &s : beam) {
+                    Columns cols(s);
+                    expand(s, false, cols);
+                    expand(s, true, cols);
+                    if (win >= 0) break;
+                }
+                select_beam();
+                if (win >= 0) {
+                    votes[win] += depth - d + 2;
+                    break;
+                }
+                if (beam.empty()) break;
+                // Score the best continuation per root at each horizon.
+                // Censor pruned alternatives instead of infinite loss.
+                int stamp = t * depth + d;
+                for (const auto &s : beam) {
+                    if (counted[s.root] == stamp) continue;
+                    counted[s.root] = stamp;
+                    votes[s.root] += std::exp(beam.front().cost - s.cost);
+                }
+            }
+        }
+        for (int i = 0; i < n_moves; ++i)
+            if (votes[i] > votes[fallback]) fallback = i;
+        return fallback;
+    }
+
     int run(State &start, const int8_t *moves, int n_moves, int draws) {
         prepare(start);
         for (int m = 0; m < n_moves; ++m, moves += 4) {
@@ -698,30 +889,8 @@ struct Search {
             if (win >= 0) return win; // first winning ply minimizes pieces
             if (candidates.empty()) return best;
             best = std::min_element(candidates.begin(), candidates.end(), better)->root;
-            if (depth == horizon && !hold_enabled) return best;
-            // Keep the best history for each transposition, including hold.
-            size_t limit = std::min(candidates.size(), size_t(width) * 2);
-            if (limit < candidates.size())
-                std::nth_element(candidates.begin(), candidates.begin() + limit, candidates.end(), order);
-            std::sort(candidates.begin(), candidates.begin() + limit, order);
-            beam.clear();
-            std::vector<int> slots(4 * width, -1);
-            for (size_t i = 0; i < limit && int(beam.size()) < width; ++i) {
-                const State &s = candidates[i];
-                uint32_t h = (s.hold + 1) * 31 + s.cursor;
-                for (int j = s.top; j < H - s.cheese; ++j) h = h * 16777619u ^ s.board[j];
-                size_t pos = h % slots.size();
-                while (slots[pos] >= 0) {
-                    const auto &b = beam[slots[pos]];
-                    if (s.hold == b.hold && s.cursor == b.cursor && s.cheese == b.cheese &&
-                        s.raised == b.raised && s.board == b.board) break;
-                    pos = (pos + 1) % slots.size();
-                }
-                if (slots[pos] < 0) {
-                    slots[pos] = int(beam.size());
-                    beam.push_back(s);
-                }
-            }
+            if (depth == horizon && (!hold_enabled || (count == 1 && start.hold == empty))) return best;
+            select_beam();
             if (pruning && pruning->depth == depth && beam.size() >= 2) {
                 for (int i = 0; i < 2; ++i) {
                     const State &s = beam[pruning->ranks[i] % beam.size()];
@@ -733,9 +902,8 @@ struct Search {
             // No descendant can change the action once all roots agree.
             if (std::all_of(beam.begin(), beam.end(), [best](const State &s) { return s.root == best; }))
                 return best;
-            candidates.clear();
-            cutoff = std::numeric_limits<float>::infinity();
-            if (depth == horizon) return expected(draws, n_moves, best);
+            if (depth == horizon)
+                return strata ? forecast(start, draws, n_moves, best) : expected(draws, n_moves, best);
             adjust = pruning && !pruning->depth && depth + 1 < horizon;
             for (const auto &s : beam) {
                 Columns cols(s);
@@ -748,18 +916,19 @@ struct Search {
 };
 } // namespace
 
-extern "C" int bore_search_residue(const int8_t *rules, const Row *rows, const int8_t *queue,
+extern "C" int bore_search_strata(const int8_t *rules, const Row *rows, const int8_t *queue,
                                 int count, int hold, int hold_enabled, int cheese, int remaining,
                                 int stack, int refill, const int8_t *moves, int n_moves,
                                 int width, const float *weights, float *root_costs,
                                 int draws, int always_change_hole, float *statistics,
-                                Pruning *pruning, int residue_limit) {
+                                Pruning *pruning, int residue_limit, int strata) {
     try {
         Search search{Rules(rules), queue, count, remaining - cheese, stack, width,
                       bool(refill), bool(hold_enabled), {}, weights, {}, {}, -1, root_costs};
         search.statistics = statistics;
         search.pruning = pruning;
         search.residue_limit = residue_limit;
+        search.strata = strata;
         // At 100% messiness, exclude the bottom visible hole. If the
         // stack is empty there is no public anchor. Keep the distribution
         // fixed even when a simulated move clears the last visible row.
