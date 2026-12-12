@@ -71,6 +71,11 @@ class Btn(IntEnum):
     HOLD = 7
 
 
+def cheese_refill_target(stack: int, cleared: bool, instant: bool) -> int:
+    """Minimum stack after a lock, before capping by the remaining goal."""
+    return min(stack, 3) if cleared and not instant else stack
+
+
 @dataclass
 class GameConfig:
     lock_delay_ms: int = 500
@@ -100,10 +105,8 @@ class GameConfig:
     # (clean, four-tris-style shafts); 100% — Jstris default cheese — never
     # lets two adjacent rows share a hole, so nothing lines up for an I.
     cheese_messiness: float = 100.0
-    # Refill trigger. Jstris (False): a downstack combo keeps the field
-    # reduced — the cheese is only topped back up by a placement that clears
-    # nothing, player junk included. TETR.IO-style (True): topped back up
-    # after every placement, clears included.
+    # Jstris keeps at least three rows during combos and refills fully on
+    # a miss. TETR.IO-style (True) refills fully even on clears.
     cheese_refill_on_clear: bool = False
     jstris_lock: bool = False  # L2/L3 time limits instead of a move budget
 
@@ -423,9 +426,7 @@ class Game:
             dug = sum(-2 in self.styles[i] for i in cleared)
             self.cheese_on_board -= dug
             self.cheese_dug += dug
-            # Jstris: the downstack combo is any line clear — clearing player
-            # junk keeps it (and the reduced field); only a placement that
-            # clears nothing lets the cheese back in
+            # Clearing only player-built rows also continues the combo.
             self._cheese_last_clear = n > 0
         if n:
             B.clear_rows(self.rows, cleared)
@@ -574,12 +575,12 @@ class Game:
         return hole
 
     def _cheese_target(self) -> int:
-        """Garbage rows the cheese stack should hold: always ``cheese_rows``
-        without a goal (infinite cheese); with a goal, capped at the cheese
-        lines still needed so the final dig finishes on a drained board."""
+        target = cheese_refill_target(
+            self.cfg.cheese_rows, self._cheese_last_clear, self.cfg.cheese_refill_on_clear
+        )
         if self.cfg.goal_lines is None:
-            return self.cfg.cheese_rows
-        return min(self.cfg.cheese_rows, max(0, self.cfg.goal_lines - self.cheese_dug))
+            return target
+        return min(target, max(0, self.cfg.goal_lines - self.cheese_dug))
 
     def _cheese_refill(self) -> None:
         """Cheese (dig) mode: rise new garbage rows so the stack holds the
@@ -604,12 +605,7 @@ class Game:
         then the optional TGM-style IHS/IRS, then the block-out check."""
         if apply_garbage and not self.over:
             self._apply_due_garbage()
-            # Jstris: a downstack combo keeps the field reduced; the cheese
-            # only comes back when a placement clears nothing. TETR.IO
-            # (cheese_refill_on_clear): topped back up after every placement.
-            if self.cfg.cheese_rows and (
-                self.cfg.cheese_refill_on_clear or not self._cheese_last_clear
-            ):
+            if self.cfg.cheese_rows:
                 self._cheese_refill()
             if self.over:
                 return

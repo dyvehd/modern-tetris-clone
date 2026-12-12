@@ -26,14 +26,9 @@ the agent commits, never legality:
   contains-garbage style test; a fully-junk row inside the cheese region
   is the only divergence, and it cannot arise while the region is pure).
 
-Leaf rule (refill-exact): a placement is expanded unless the engine would
-refill after it — a no-clear lock when the cheese on board has dropped
-below its target (``min(stack, goal − dug)``). Below level 10 the target is
-always already on board (no refill ever fires); at level 10 a top-up row
-can appear after a no-clear lock, and positions past such a lock are
-unknowable in advance (the hole position is engine RNG) — those, and only
-those, are leaves. Wins are terminals. All other placements — clearing or
-not — are expanded, so setup moves are planned like any other move.
+Leaf rule (refill-exact): stop at wins and at locks that introduce unknown
+garbage holes. Jstris restores the full stack on a miss and maintains a
+three-row floor on clears. Neither rule adds rows beyond the remaining goal.
 
 Plans are compared at a common horizon: winning plans by fewest pieces
 (pieces dominate eval: a win is a win), then shortest; non-winning plans by
@@ -46,6 +41,7 @@ from __future__ import annotations
 
 from ..engine import board as B
 from ..engine.constants import FIELD_H, PieceType
+from ..engine.game import cheese_refill_target
 from .agents import BaseAgent
 from .cheese import Decision, Obs, candidate_moves
 from .eval import EvalWeights, eval_board
@@ -277,17 +273,17 @@ class BeamAgent(BaseAgent):
     ) -> list[_Node]:
         """Children of ``node`` over every engine-branch placement. A child
         is a refill leaf when the engine would top the cheese back up after
-        its lock: a no-clear lock with cheese below target (the hole position
-        of the new row is engine RNG — unknowable, so not plannable)."""
+        its lock: new hole positions are unknowable."""
         out = []
+        clear_target = cheese_refill_target(stack, True, obs.refill_on_clear)
         for piece, hold_used, hold_after, can_hold_after, queue_after in _hold_transitions(node):
             for p in enumerate_placements(node.rows, piece, allow_180=obs.allow_180):
                 rows2, lines, dug = lock_and_count(node.rows, p, node.cheese_left)
                 total_dug = node.dug + dug
                 on_board = max(0, node.cheese_left - dug)
                 won = total_dug >= obs.goal
-                target = min(stack, obs.goal - total_dug)
-                refill = lines == 0 and target - on_board > 0
+                target = clear_target if lines else stack
+                refill = on_board < min(target, obs.goal - total_dug)
                 # wins dominate by pieces, shortest first
                 score = self._winner_score(node.pieces + 1) if won else self._child_score(
                     obs, node, rows2, total_dug, node.pieces + 1

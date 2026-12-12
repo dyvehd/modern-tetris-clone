@@ -1,9 +1,9 @@
 """Cheese (dig) race: starting stack, messiness, refill trigger, goal cap.
 
 Mechanics: Jstris-style dirty cheese (adjacent holes never align) with a
-per-row hole-change chance ("messiness", TETR.IO's term), topped back up
-only when a placement clears nothing (Jstris) or after every placement
-(TETR.IO). Cross-checked against four-tris' cheese code and Techmino's
+per-row hole-change chance ("messiness", TETR.IO's term), with a three-row
+combo floor (Jstris) or full refill after every placement (TETR.IO).
+Cross-checked against four-tris' cheese code and Techmino's
 parts/eventsets/dig_*.lua + getHolePos, 2026-09-07.
 """
 
@@ -55,6 +55,27 @@ def test_messiness_is_a_per_row_column_change_chance():
     changes = sum(a != b for a, b in zip(holes, holes[1:]))
     # 50% chance to move per row: ~150 of 299 transitions (seed-pinned)
     assert 80 < changes < 220
+
+
+def test_combo_restores_only_missing_rows_and_respects_remaining_goal():
+    game = make_game(cheese_rows=9, goal_lines=14, cheese_messiness=0)
+    hole = hole_of(game.rows[-1])
+    # Four aligned digs per I: 9 -> 5 -> 1 (+2) -> 0 (+3).
+    for dug, height in [(4, 5), (8, 3), (11, 3)]:
+        place(game, PieceType.I, x=hole - 2, y=0, rot=1)
+        hard_drop(game)
+        assert (game.cheese_dug, game.cheese_on_board) == (dug, height)
+
+
+def test_three_row_dig_reveals_one_new_hole_unless_at_goal_cap():
+    for goal, expected in [(100, 3), (3, 2), (None, 3)]:
+        game = make_game(cheese_rows=3, goal_lines=goal)
+        hole = hole_of(game.rows[-3])
+        survivors = game.rows[-2:]
+        place(game, PieceType.I, x=hole - 2, y=0, rot=1)
+        hard_drop(game)
+        assert (game.cheese_dug, game.cheese_on_board) == (1, expected)
+        assert game.rows[FIELD_H - expected:FIELD_H - expected + 2] == survivors
 
 
 def test_jstris_refill_waits_for_the_combo_to_break():
@@ -200,10 +221,8 @@ def test_clearing_your_own_stack_does_not_count_toward_the_goal():
     assert game.lines == 2
     assert game.cheese_dug == 0  # own lines never count
     assert not game.over  # the race is untouched
-    # the clear DID keep the downstack combo alive (Jstris counts any line),
-    # so this placement brings no cheese back; the NEXT placement, clearing
-    # nothing, does
-    assert game.cheese_on_board == 0
+    # Even a player-only clear restores the combo floor, not the full stack.
+    assert game.cheese_on_board == 3
     place(game, PieceType.O, x=0, y=0)
     hard_drop(game)
     assert game.lines == 2  # cleared nothing

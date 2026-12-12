@@ -2,12 +2,7 @@
 
 The money tests are the pinned level-1 edge seeds (401938 etc.): 2-piece
 true minimums that greedy's 1-ply myopia misses — the search must find
-them. The quiescence rule is what makes that reliable: a no-clear placement
-is a leaf at every ply, because under Jstris refill semantics the cheese
-tops back up after it with unknowable hole positions, so no future win can
-be credited through a combo break (the beam originally lost these seeds by
-committing junk placements on the promise of a next-piece dig that the
-refill destroyed).
+them. Search stops at placements that would introduce unknown garbage.
 """
 
 import pytest
@@ -215,6 +210,24 @@ def test_beam_direct_and_navigated_agree():
 
 # corrected teacher (reviews 1+2: engine-exact hold/queue transitions,
 # refill-exact leaf rule, horizon-consistent comparison) -----------------------
+
+
+@pytest.mark.parametrize("stack,goal,instant,refill", [
+    (3, 100, False, True),
+    (3, 3, False, False),
+    (4, 100, False, False),
+    (4, 100, True, True),
+    (2, 100, False, True),
+])
+def test_beam_stops_at_new_garbage_holes(stack, goal, instant, refill):
+    env = CheeseEnv(level=goal, stack=stack, refill_on_clear=instant)
+    game = cheese_start(env, 35, *range(stack))
+    game.tick()
+    obs = _observe(game, env)
+    root = search._Node(list(obs.rows), None, False, (PieceType.I,), 0, stack, 0., None, 0)
+    moves = BeamAgent()._expand(obs, root, stack)
+    digs = [child for child in moves if child.dug]
+    assert digs and all(child.refill == refill for child in digs)
 
 
 def test_l2_seed35_two_piece_win():

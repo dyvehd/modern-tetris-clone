@@ -200,6 +200,7 @@ void rests(const State &s, const Piece &p, int spawn, const Columns &cols, Visit
     }
 }
 
+constexpr int combo_floor = 3;
 #include "fast.h"
 
 struct Search {
@@ -459,7 +460,10 @@ struct Search {
         }
         s.top = top + cleared;
         // Unknown garbage displaces known rows but cannot earn a dig.
-        if (refill || !cleared) s.raised = std::min(unseen, stack - s.cheese);
+        // Sampled rows waiting below the field make raised negative.
+        // Expose enough to reach the floor, never retract an earlier rise.
+        const int target = refill || !cleared ? stack : std::min(stack, combo_floor);
+        s.raised = std::max(parent.raised, std::min(unseen, target - s.cheese));
         return s.top >= s.raised;
     }
 

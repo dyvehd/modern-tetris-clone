@@ -144,7 +144,8 @@ struct Beam {
         float cost = v + .16f * s.history;
         if (cost > cutoff) return;
         bool cleared = depth < s.depth || m != (s.field | placed);
-        int hidden = cleared ? s.hidden : std::max(0, depth - 9);
+        int hidden = std::max(0, depth - (cleared ? combo_floor : 9));
+        if (cleared) hidden = std::min(hidden, s.hidden);
         work.push_back({m, depth, hold, cost, v + .5f * s.history, hidden, s.roots});
         if (int(work.size()) == 4 * width) {
             auto mid = work.begin() + 2 * width;

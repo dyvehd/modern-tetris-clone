@@ -153,8 +153,9 @@ def test_refill_forecast_averages_only_possible_holes():
 
 
 @pytest.mark.parametrize("agent_type", AGENTS)
-def test_no_hold_no_half_turn_and_immediate_refill(agent_type):
-    env = CheeseEnv(level=4, stack=2, previews=2, refill_on_clear=True, hold_enabled=False, allow_180=False)
+@pytest.mark.parametrize("instant", [False, True])
+def test_no_hold_no_half_turn_and_small_stack_refill(agent_type, instant):
+    env = CheeseEnv(level=4, stack=2, previews=2, refill_on_clear=instant, hold_enabled=False, allow_180=False)
     result = run_episode(agent_type(width=32), env, 13, navigate=True)
     assert result.won and result.dug == 4
     assert all(Action.HOLD not in p and Action.ROT_180 not in p for p in result.inputs)
