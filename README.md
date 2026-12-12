@@ -352,7 +352,9 @@ g++ -std=c++17 -O3 -march=native -fPIC -shared bots/bore/search.cpp -o bots/buil
 and held pieces. It estimates how soon each player row must clear to
 expose upcoming holes, and how many pieces are needed to fill separated
 gaps. It tracks the height of future refills without guessing their hole
-columns or crediting unseen digs. During sustained refills it uses weights
+columns or crediting unseen digs. Beyond the previews, it averages over
+the next two draws using public seven-bag counts, comparing each
+draw with the known reserve. During sustained refills it uses weights
 tuned on paired games; within two stacks of the finish it switches to
 short-race weights. The trainer recommends the beam's move and ranks
 alternatives by their one-placement costs.

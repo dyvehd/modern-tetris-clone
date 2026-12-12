@@ -166,7 +166,7 @@ struct Search {
     float *root_costs;
     int clean_suffix = H;
     float cutoff = std::numeric_limits<float>::infinity();
-    bool finish_only = false;
+    static constexpr float reserve[] = {1.f, .4f, .4f, -.5f, 0.f, .25f, 0.f};
 
     static bool order(const State &a, const State &b) {
         if (a.cost != b.cost) return a.cost < b.cost;
@@ -269,7 +269,6 @@ struct Search {
         int height = base - s.top;
         // The unplayed piece is still available after the preview runs
         // out. I can service deep shafts; O cannot dig a single-cell hole.
-        constexpr float reserve[] = {1.f, .4f, .4f, -.5f, 0.f, .25f, 0.f};
         float option = s.hold == empty ? 0.f : reserve[s.hold];
         return weights[9] * packing(s) + weights[0] * s.cheese + weights[1] * debt + weights[2] * buried
              + weights[3] * height * runway + weights[4] * jagged * runway
@@ -277,13 +276,9 @@ struct Search {
              + weights[7] * std::max(0, height + s.cheese + s.raised - 16);
     }
 
-    void place(const State &parent, const Shape &shape, int x, int y,
-               int cursor, int hold, int root) {
-        if (y + shape.bottom < 20 + parent.raised) return; // lock-out
-        State s = parent;
-        s.hold = hold;
-        s.cursor = cursor;
-        s.root = root;
+    bool lock(const State &parent, const Shape &shape, int x, int y, State &s) const {
+        if (y + shape.bottom < 20 + parent.raised) return false;
+        s = parent;
         int top = std::min(parent.top, y + shape.top);
         int cleared = 0;
         const Row *mask = shape.masks[x + 2];
@@ -300,16 +295,23 @@ struct Search {
             std::fill_n(s.board.data() + top, cleared, 0);
         }
         s.top = top + cleared;
+        // Unknown garbage displaces known rows but cannot earn a dig.
+        if (refill || !cleared) s.raised = std::min(unseen, stack - s.cheese);
+        return s.top >= s.raised;
+    }
+
+    void place(const State &parent, const Shape &shape, int x, int y,
+               int cursor, int hold, int root) {
+        State s;
+        if (!lock(parent, shape, x, y, s)) return;
+        s.hold = hold;
+        s.cursor = cursor;
+        s.root = root;
         if (!s.cheese && !unseen) {
             if (parent.cursor == 0) root_costs[root] = 0;
             if (win < 0) win = root;
             return;
         }
-        if (finish_only) return;
-        // Unknown garbage is below all known rows. Track its displacement,
-        // never sample the engine RNG or claim progress on hidden holes.
-        if (refill || !cleared) s.raised = std::min(unseen, stack - s.cheese);
-        if (s.top < s.raised) return;
         if (cursor < count) {
             const Piece &next = rules.pieces[queue[cursor]];
             if (!fits(s, next.shape[0], next.spawn, rules.spawn_y + s.raised)) return;
@@ -334,18 +336,9 @@ struct Search {
         int idx = s.cursor;
         if (swap && !hold_enabled) return;
         int held = s.hold;
-        int active;
-        if (idx == count) {
-            // We can always swap an unknown spawn for a known reserve
-            // below the skyline. No identity is assumed for that spawn.
-            if (!swap || held == empty || s.top < rules.spawn_y + s.raised + 2) return;
-            active = held;
-            held = empty;
-        } else {
-            active = queue[idx++];
-        }
-        if (swap && held != empty && active == held) return;
-        if (swap && s.cursor < count) {
+        int active = queue[idx++];
+        if (swap && active == held) return;
+        if (swap) {
             if (held == empty) {
                 if (idx == count) return;
                 held = queue[idx++];
@@ -358,7 +351,100 @@ struct Search {
               });
     }
 
-    int run(State &start, const int8_t *moves, int n_moves) {
+    // Score the best drop without assigning any value to the piece kept
+    // in reserve. This lets every possible pairing reuse the same result.
+    struct Drop {
+        State board{};
+        float cost = std::numeric_limits<float>::infinity();
+        bool wins = false;
+    };
+
+    Drop best_drop(const State &s, int piece, bool straight) const {
+        Drop best;
+        rests(s, rules.pieces[piece], rules.spawn_y + s.raised, straight,
+              [&](const Shape &shape, int x, int y) {
+                  State child;
+                  if (best.wins || !lock(s, shape, x, y, child)) return;
+                  if (!child.cheese && !unseen) {
+                      best.wins = true;
+                      return;
+                  }
+                  child.hold = empty;
+                  float cost = evaluate(child);
+                  if (cost < best.cost) {
+                      best.cost = cost;
+                      best.board = child;
+                  }
+              });
+        return best;
+    }
+
+    float keeping(const Drop &drop, int piece) const {
+        return drop.cost - weights[10] * reserve[piece];
+    }
+
+    // The second draw is still unknown when choosing the first drop.
+    float followup(const State &s, int held, int draws) const {
+        bool straight = straight_only(s);
+        Drop known = best_drop(s, held, straight);
+        if (known.wins) return 0.f;
+        float total = 0.f;
+        for (int p = 0; p < 7; ++p) {
+            if (!(draws & (1 << p))) continue;
+            Drop fresh = p == held ? known : best_drop(s, p, straight);
+            if (!fresh.wins) total += std::min(keeping(known, p), keeping(fresh, held));
+        }
+        return total / __builtin_popcount(draws);
+    }
+
+    int expected(int draws, int n_moves, int fallback) const {
+        // After the next reveal we can change all but the first move.
+        // Minimize per draw within each root, then average across draws.
+        std::vector<std::array<float, 7>> losses(n_moves);
+        for (auto &row : losses) row.fill(std::numeric_limits<float>::infinity());
+        float best = std::numeric_limits<float>::infinity();
+        for (size_t i = 0; i < beam.size(); ++i) {
+            const State &s = beam[i];
+            int known = s.cursor < count ? queue[s.cursor] : s.hold;
+            if (known == empty || s.top < rules.spawn_y + s.raised + 2) continue;
+            // Bound the stochastic extension, but never miss a proven
+            // finish using the last visible piece anywhere in the beam.
+            if (i >= 32 && unseen) break;
+            bool straight = straight_only(s);
+            Drop visible = best_drop(s, known, straight);
+            if (visible.wins) return s.root;
+            if (i >= 32) continue;
+            float total = 0.f;
+            for (int p = 0; p < 7; ++p) {
+                if (!(draws & (1 << p))) continue;
+                Drop fresh = p == known ? visible : best_drop(s, p, straight);
+                float value = -1.f; // win conditional on this draw
+                if (!fresh.wins) {
+                    bool use_known = keeping(visible, p) < keeping(fresh, known);
+                    const Drop &drop = use_known ? visible : fresh;
+                    int held = use_known ? p : known;
+                    int next = draws ^ (1 << p);
+                    value = keeping(drop, held);
+                    if (value < std::numeric_limits<float>::infinity()) {
+                        float future = followup(drop.board, held, next ? next : 127);
+                        // Compare costs at the same ply (about two cost
+                        // units per dig), discounting the less certain estimate.
+                        value += .6f * (future + 2.f - value);
+                    }
+                }
+                auto &loss = losses[s.root][p];
+                loss = std::min(loss, value + .1f * s.cost);
+                total += loss;
+            }
+            if (total < best) {
+                best = total;
+                fallback = s.root;
+            }
+        }
+        return fallback;
+    }
+
+    int run(State &start, const int8_t *moves, int n_moves, int draws) {
         prepare(start);
         for (int m = 0; m < n_moves; ++m, moves += 4) {
             int swap = moves[0], r = moves[1], x = moves[2], y = moves[3];
@@ -374,7 +460,7 @@ struct Search {
             if (win >= 0) return win; // first winning ply minimizes pieces
             if (candidates.empty()) return best;
             best = std::min_element(candidates.begin(), candidates.end(), better)->root;
-            if (depth == horizon && (unseen || !hold_enabled)) return best;
+            if (depth == horizon && !hold_enabled) return best;
             // Keep the best history for each transposition, including hold.
             size_t limit = std::min(candidates.size(), size_t(width) * 2);
             if (limit < candidates.size())
@@ -400,16 +486,7 @@ struct Search {
             }
             candidates.clear();
             cutoff = std::numeric_limits<float>::infinity();
-            if (depth == horizon) {
-                finish_only = true;
-                // One last visible source can prove a finish. Otherwise
-                // keep the previous horizon's estimate, including reserve.
-                for (const auto &s : beam) {
-                    expand(s, s.cursor == count, straight_only(s));
-                    if (win >= 0) return win;
-                }
-                return best;
-            }
+            if (depth == horizon) return expected(draws, n_moves, best);
             for (const auto &s : beam) {
                 bool straight = straight_only(s);
                 expand(s, false, straight);
@@ -421,10 +498,10 @@ struct Search {
 };
 } // namespace
 
-extern "C" int bore_decide(const int8_t *rules, const Row *rows, const int8_t *queue,
+extern "C" int bore_search(const int8_t *rules, const Row *rows, const int8_t *queue,
                            int count, int hold, int hold_enabled, int cheese, int remaining,
                            int stack, int refill, const int8_t *moves, int n_moves,
-                           int width, const float *weights, float *root_costs) {
+                           int width, const float *weights, float *root_costs, int draws) {
     try {
         Search search{Rules(rules), queue, count, remaining - cheese, stack, width,
                       bool(refill), bool(hold_enabled), {}, weights, {}, {}, -1, root_costs};
@@ -433,7 +510,7 @@ extern "C" int bore_decide(const int8_t *rules, const Row *rows, const int8_t *q
         while (start.top < H && !rows[start.top]) ++start.top;
         start.hold = hold;
         start.cheese = cheese;
-        return search.run(start, moves, n_moves);
+        return search.run(start, moves, n_moves, draws);
     } catch (const std::bad_alloc &) {
         return -2;
     }

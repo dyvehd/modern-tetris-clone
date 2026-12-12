@@ -40,6 +40,22 @@ CRUISE_WEIGHTS = (0.992, -0.0071, 0.1845, 0.1339, 0.0617, 0.6302, 0.0437, 1.0, 0
 _Weights = C.c_float * len(FINISH_WEIGHTS)
 
 
+def _draw_mask(obs: Obs) -> int:
+    """Possible first unseen draws, assuming an aligned seven-bag."""
+    full = (1 << 7) - 1
+    visible = (obs.active, *obs.queue)
+    # A filled hold accounts for one additional deal, not one per swap.
+    used = (obs.pieces_placed + int(obs.hold is not None) + len(visible)) % 7
+    if not obs.can_hold or not used or used > len(visible):
+        return full
+    mask = full
+    for p in visible[-used:]:
+        if not mask & (1 << p):  # edited queue, not a standard bag
+            return full
+        mask ^= 1 << p
+    return mask
+
+
 class BoreAgent(BaseAgent):
     """Rank legal engine moves by estimated material needed to uncover the digs."""
 
@@ -50,11 +66,11 @@ class BoreAgent(BaseAgent):
         self.width = width
         self._weights = _Weights(*(weights if weights is not None else FINISH_WEIGHTS))
         self._cruise = _Weights(*CRUISE_WEIGHTS) if weights is None else self._weights
-        self._search = C.CDLL(str(_LIBRARY)).bore_decide
+        self._search = C.CDLL(str(_LIBRARY)).bore_search
         byte_p = C.POINTER(C.c_int8)
         self._search.argtypes = [
             byte_p, C.POINTER(C.c_uint16), byte_p, *([C.c_int] * 7),
-            byte_p, C.c_int, C.c_int, C.POINTER(C.c_float), C.POINTER(C.c_float),
+            byte_p, C.c_int, C.c_int, C.POINTER(C.c_float), C.POINTER(C.c_float), C.c_int,
         ]
         self._search.restype = C.c_int
 
@@ -90,6 +106,7 @@ class BoreAgent(BaseAgent):
             _RULES[obs.allow_180], (C.c_uint16 * FIELD_H)(*obs.rows), queue, len(queue),
             -1 if obs.hold is None else obs.hold, obs.hold_enabled, obs.cheese_on_board,
             remaining, obs.stack, obs.refill_on_clear, targets, len(moves), self.width, weights, costs,
+            _draw_mask(obs),
         )
         if index == -2:
             raise MemoryError("Bore beam allocation failed")

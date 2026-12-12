@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 
 from conftest import cheese_start
-from tetris.ai.bore import BoreAgent, _LIBRARY
+from tetris.ai.bore import BoreAgent, _draw_mask, _LIBRARY
 from tetris.ai.cheese import CheeseEnv, _observe, run_episode, run_episode_from
 from tetris.engine.constants import PieceType
 from tetris.engine.game import Action, Game
@@ -43,6 +43,31 @@ def test_hold_locked_and_queue_truncated():
     assert agent.decide(_observe(game, env)) == move
     with pytest.raises(ValueError, match="five previews"):
         agent.decide(replace(obs, queue=tuple(game.queue)))
+
+
+def test_public_bag_boundary_and_edits():
+    env = CheeseEnv(level=18)
+    game = Game(env.game_config(), seed=7)
+    game.tick()
+    obs = _observe(game, env)
+    all_pieces = (1 << 7) - 1
+    # Six visible deals leave exactly one possibility at the opening.
+    assert _draw_mask(obs) == 1 << game.queue[5]
+    assert _draw_mask(replace(obs, queue=(obs.active,) * 5)) == all_pieces
+    game.tick([Action.HOLD, Action.HARD_DROP])
+    obs = _observe(game, env)
+    # Holding from empty and placing advanced the stream twice. Only
+    # the last preview belongs to the second bag.
+    assert _draw_mask(obs) == all_pieces ^ (1 << obs.queue[-1])
+    assert _draw_mask(replace(obs, queue=obs.queue[:-1])) == all_pieces
+    assert _draw_mask(replace(obs, queue=())) == all_pieces
+
+
+def test_single_preview_preserves_two_piece_finish():
+    env = CheeseEnv(level=2, previews=1)
+    game = cheese_start(env, 35, 6, 9)
+    result = run_episode_from(game, BoreAgent(), env, navigate=True)
+    assert result.won and result.pieces == 2
 
 
 def test_no_hold_no_half_turn_and_immediate_refill():
