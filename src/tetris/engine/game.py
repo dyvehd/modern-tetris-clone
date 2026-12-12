@@ -55,6 +55,7 @@ class Action(IntEnum):
     SOFT_DROP = 6  # one tick of soft-drop gravity
     HARD_DROP = 7
     HOLD = 8
+    GRAVITY_STEP = 9  # advance one row of gravity in untimed practice
 
 
 class Btn(IntEnum):
@@ -279,6 +280,8 @@ class Game:
             self._hard_drop(piece, held)
         elif action is Action.HOLD:
             self._do_hold(held)
+        elif action is Action.GRAVITY_STEP and self.cfg.gravity_g == 0:
+            self.gravity_accum = 1.0
         # Action.SOFT_DROP / NOOP: soft drop is handled via gravity below.
 
     # ------------------------------------------------------------- movement

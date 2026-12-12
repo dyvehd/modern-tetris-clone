@@ -84,6 +84,8 @@ navigation is always the repo's own movegen/pathfinder, so a hint is
 exactly what the bot's choice can actually reach in our engine (the same
 placement protocol every learner uses).
 
+- **Gravity step** — press `.` in manual trainer play to descend one row
+  without locking. AI paths can use this to rotate midway through a fall.
 - **AI shadows** — the bot's PLAN drawn as corner-tick outlines on the
   board (clearly not your piece's solid ghost), each shadow in its own
   piece's color. Rank 0 is the move that gets played (the same placement

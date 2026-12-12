@@ -2,18 +2,15 @@
 
 Given a playfield and a piece, enumerate every resting placement that is
 actually reachable by legal inputs — shifts, SRS rotations (kicks
-included, optionally 180) and sonic drops (infinite soft drop) — starting
+included, optionally 180), single gravity steps and sonic drops — starting
 from the standard spawn state. Spin-ins are found because this is a BFS
 over movement states, not a drop-column enumeration: a T-spin slot that no
 fall can enter shows up here with its spin classification, and nothing
 unreachable ever does.
 
-Finite soft drop (stopping mid-column) is deliberately NOT an edge. Nearly
-all competitive play uses infinite SDF, and placements that require a
-mid-air stop are rare and generally poor moves — the cost of losing them
-is far smaller than the cost of carrying finite-SDF timing/replay edge
-cases through the whole AI stack. Rotations, kicks and corner checks use
-the same board primitives as Game. Only a rotation directly into a rest
+In untimed play a gravity step represents waiting for one row of descent.
+Rotations, kicks and corner checks use the same board primitives as Game.
+Only a rotation directly into a rest
 is spin-eligible: a hard drop that travels any distance is a fall.
 
 Movement states are tiny and closed: at most 4 rotations x 13 x-values x
@@ -77,8 +74,7 @@ def successors(
     rows: list[int], piece: PieceType, rot: int, x: int, y: int, allow_180: bool
 ) -> list[tuple[int, int, int, int, Action]]:
     """All movement edges from a state as (rot, x, y, arrival_cls, action).
-    The downward edge is a sonic drop: all the way to the column rest in
-    one input (the infinite-SDF branch of ``Game._apply_gravity``)."""
+    A gravity step can stop above a landing; a sonic drop cannot."""
     out = []
     for dx, action in ((-1, Action.LEFT), (1, Action.RIGHT)):
         nx = x + dx
@@ -87,6 +83,8 @@ def successors(
     ny = B.ghost_y(rows, piece, rot, x, y)
     if ny > y:
         out.append((rot, x, ny, CLS_PLAIN, Action.SOFT_DROP))
+        if ny > y + 1:
+            out.append((rot, x, y + 1, CLS_PLAIN, Action.GRAVITY_STEP))
     if piece is not PieceType.O:
         for delta, action in (_ROTATIONS if allow_180 else _ROTATIONS[:2]):
             target = B.rotation_target(rows, piece, rot, x, y, delta)
@@ -105,7 +103,10 @@ def _movement_masks(
     only on the outgoing edge, never on how the parent was reached."""
     if B.collides(rows, piece, 0, SPAWN_X[piece], SPAWN_Y):
         return {}  # block out: the piece cannot spawn at all
-    start = (0, SPAWN_X[piece], SPAWN_Y)
+    # In empty air every orientation and horizontal position is reachable
+    # without kicks. Skip the identical layers above the tallest block.
+    top = next((i for i, row in enumerate(rows) if row), len(rows))
+    start = (0, SPAWN_X[piece], max(SPAWN_Y, top - 4))
     masks: dict[tuple[int, int, int], int] = {start: _CLS_BIT[CLS_PLAIN]}
     queue = deque([start])
     while queue:

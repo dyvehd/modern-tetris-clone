@@ -103,6 +103,22 @@ def test_triangle_every_placement_replays_exactly(board_name, piece):
         _assert_replay(rows, piece, p, path)
 
 
+@pytest.mark.parametrize("roof,slot,x", [
+    ("###..#####", "#...######", 1),
+    ("..###..#..", "###...####", 3),
+    ("######..##", "####...###", 4),
+])
+def test_midair_j_tuck(roof, slot, x):
+    # Qinghan's doubles (replays 61974743, 79627720 and 80099039).
+    garbage = "#" * (x + 2) + "." + "#" * (7 - x)
+    rows = art_rows(f"{roof}\n{slot}\n{garbage}")
+    cells = ((38, x), (38, x + 1), (38, x + 2), (39, x + 2))
+    target = next(p for p in enumerate_placements(rows, PieceType.J) if p.cells == cells)
+    path = find_path(rows, PieceType.J, target)
+    assert path and Action.GRAVITY_STEP in path
+    _assert_replay(rows, PieceType.J, target, path)
+
+
 def test_spawn_column_target_is_bare_hard_drop():
     # the flat placement straight below spawn: the spawn state's ghost
     # already equals the target rest, so the shortest path is one input

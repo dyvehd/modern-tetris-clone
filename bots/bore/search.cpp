@@ -164,11 +164,11 @@ void rests(const State &s, const Piece &p, int spawn, const Columns &cols, Visit
     };
     if (open) {
         // The entire entry band is empty. Every rotation and legal x can
-        // be reached there without kicks. Start BFS at the sonic drops.
+        // be reached there without kicks. Begin just above the stack.
         for (int r = 0; r < (p.rotations ? 4 : 1); ++r) {
             const Shape &shape = p.shape[r];
             for (int x = -shape.left; x + shape.right < W; ++x)
-                push(r, x, landing(r, x, spawn));
+                push(r, x, s.top - 4);
         }
     } else push(0, p.spawn, spawn);
     uint64_t locked[2][W]{};
@@ -176,7 +176,7 @@ void rests(const State &s, const Piece &p, int spawn, const Columns &cols, Visit
         auto [r, x, y] = queue[head];
         const Shape &shape = p.shape[r];
         int gy = landing(r, x, y);
-        if (y != gy) push(r, x, gy);
+        if (y != gy) push(r, x, y + 1);
         else if (p.orientations == 4) visit(shape, x, y);
         else {
             uint64_t bit = uint64_t(1) << (y + shape.top);

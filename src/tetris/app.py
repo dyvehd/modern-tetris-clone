@@ -326,6 +326,11 @@ class App:
         cfg = t.cfg
         from .trainer.backends import available_backends
 
+        if key == pygame.K_PERIOD and not cfg.automove and self.game is not None:
+            from .engine.game import Action
+
+            self.game.tick([Action.GRAVITY_STEP])
+            return True
         if key == pygame.K_F1:
             cfg.toggle("ai")
             note = f"AI {'on' if cfg.ai_on else 'off'}"
