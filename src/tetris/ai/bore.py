@@ -35,18 +35,21 @@ def _rules(allow_180: bool):
 _RULES = (_rules(False), _rules(True))
 # Remaining cheese, filler debt, buried cells, height, side transitions,
 # Deep wells, fragmentation, top-out risk, history, pocket packing, reserve.
-DEFAULT_WEIGHTS = (0.72, 0.015, 0.09, 0.49, 0.008, 0.85, 0.03, 1.0, 0.15, 1.0, 0.92)
+FINISH_WEIGHTS = (0.72, 0.015, 0.09, 0.49, 0.008, 0.85, 0.03, 1.0, 0.15, 1.0, 0.92)
+CRUISE_WEIGHTS = (0.992, -0.0071, 0.1845, 0.1339, 0.0617, 0.6302, 0.0437, 1.0, 0.1969, 1.0, 0.8574)
+_Weights = C.c_float * len(FINISH_WEIGHTS)
 
 
 class BoreAgent(BaseAgent):
     """Rank legal engine moves by estimated material needed to uncover the digs."""
 
-    def __init__(self, width: int = 192, weights: tuple[float, ...] = DEFAULT_WEIGHTS):
-        if not 1 <= width <= 65536 or len(weights) != len(DEFAULT_WEIGHTS):
-            raise ValueError(f"Expected width 1..65536 and {len(DEFAULT_WEIGHTS)} weights")
+    def __init__(self, width: int = 192, weights: tuple[float, ...] | None = None):
+        if not 1 <= width <= 65536 or (weights is not None and len(weights) != len(FINISH_WEIGHTS)):
+            raise ValueError(f"Expected width 1..65536 and {len(FINISH_WEIGHTS)} weights")
         self.name = f"bore-{width}"
         self.width = width
-        self._weights = (C.c_float * len(weights))(*weights)
+        self._weights = _Weights(*(weights if weights is not None else FINISH_WEIGHTS))
+        self._cruise = _Weights(*CRUISE_WEIGHTS) if weights is None else self._weights
         self._search = C.CDLL(str(_LIBRARY)).bore_decide
         byte_p = C.POINTER(C.c_int8)
         self._search.argtypes = [
@@ -79,10 +82,14 @@ class BoreAgent(BaseAgent):
             *(v for p, hold in moves for v in (hold, p.rot, p.x, p.y))
         )
         costs = (C.c_float * len(moves))()
+        # During sustained refills, avoid repeated jagged surfaces. Switch
+        # back to short-race costs within two stacks of the finish. Derive
+        # the phase from the observation so undo and agent reuse are safe.
+        weights = self._cruise if remaining > 2 * obs.stack else self._weights
         index = self._search(
             _RULES[obs.allow_180], (C.c_uint16 * FIELD_H)(*obs.rows), queue, len(queue),
             -1 if obs.hold is None else obs.hold, obs.hold_enabled, obs.cheese_on_board,
-            remaining, obs.stack, obs.refill_on_clear, targets, len(moves), self.width, self._weights, costs,
+            remaining, obs.stack, obs.refill_on_clear, targets, len(moves), self.width, weights, costs,
         )
         if index == -2:
             raise MemoryError("Bore beam allocation failed")
