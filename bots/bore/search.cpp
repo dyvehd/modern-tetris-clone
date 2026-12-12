@@ -12,11 +12,11 @@ using Row = uint16_t;
 using Grid = std::array<Row, H>;
 
 struct Pose { int r, x, y; };
-struct Kick { int dx, dy; };
+struct Offset { int dx, dy; };
 struct Shape {
     int top = 4, bottom = -1, left = 4, right = -1;
     Row masks[W + 2][4]{};  // box x from -2 to 9
-    Kick kicks[3][6];
+    Offset cells[4], kicks[3][6];
 };
 struct Piece {
     int spawn, rotations, orientations;
@@ -40,6 +40,7 @@ struct Rules {
             for (Shape &s : p.shape) {
                 for (int i = 0; i < 4; ++i) {
                     int dx = *data++, dy = *data++;
+                    s.cells[i] = {dx, dy};
                     s.top = std::min(s.top, dy);
                     s.bottom = std::max(s.bottom, dy);
                     s.left = std::min(s.left, dx);
@@ -75,34 +76,58 @@ inline bool fits(const State &s, const Shape &shape, int x, int y) {
     return true;
 }
 
-// On a staircase with no overhangs every rest is a straight drop. The
-// first cheese row is a floor except for one cell. If its hole is covered
-// it is isolated and cannot contain a connected tetromino.
-bool straight_only(const State &s) {
-    int base = H - s.cheese;
-    for (int i = s.top; i + 1 < base; ++i)
-        if (s.board[i] & ~s.board[i + 1]) return false;
-    return s.cheese < 2 || s.board[base] != s.board[base + 1];
-}
+// Bit y+2 represents row y, leaving room for negative SRS origins.
+// Transpose once per board, shared by all choices of active piece.
+struct Columns {
+    uint64_t occupied[W];
 
-int landing(const State &s, const Shape &shape, int x, int y) {
-    y = std::max(y, s.top - shape.bottom - 1);
-    while (fits(s, shape, x, y + 1)) ++y;
-    return y;
-}
+    explicit Columns(const State &s) {
+        std::fill_n(occupied, W, ~uint64_t(0) << (s.top + 2));
+        for (int y = s.top; y < H; ++y) {
+            // Garbage is dense: toggle gaps rather than filled cells.
+            for (int gaps = full ^ s.board[y]; gaps; gaps &= gaps - 1)
+                occupied[__builtin_ctz(gaps)] ^= uint64_t(1) << (y + 2);
+        }
+    }
+};
 
 template<class Visit>
-void rests(const State &s, const Piece &p, int spawn, bool straight, Visit visit) {
+void rests(const State &s, const Piece &p, int spawn, const Columns &cols, Visit visit) {
     const bool open = spawn + 3 < s.top;
-    if (open && straight) {
+    uint64_t valid[4][W + 2]{};
+    bool tuck = false;
+    for (int r = 0; r < (p.rotations ? 4 : 1); ++r) {
+        const Shape &shape = p.shape[r];
+        uint64_t heights = (uint64_t(1) << (H + 2 - shape.bottom))
+                         - (uint64_t(1) << (s.raised + 2 - shape.top));
+        for (int x = -shape.left; x + shape.right < W; ++x) {
+            uint64_t blocked = 0;
+            for (auto [dx, dy] : shape.cells) blocked |= cols.occupied[x + dx] >> dy;
+            uint64_t free = heights & ~blocked;
+            valid[r][x + 2] = free;
+            // Each run of free heights ends at one resting pose. With
+            // only one such pose per x and orientation, BFS adds nothing.
+            uint64_t ends = free & ~(free >> 1);
+            tuck |= (ends & (ends - 1)) != 0;
+        }
+    }
+    auto legal = [&](int r, int x, int y) {
+        return unsigned(x + 2) < W + 2 && unsigned(y + 2) < H + 2 &&
+               (valid[r][x + 2] & (uint64_t(1) << (y + 2)));
+    };
+    auto landing = [&](int r, int x, int y) {
+        // Bits past the floor are always zero, so the complement is nonzero.
+        return y + __builtin_ctzll(~(valid[r][x + 2] >> (y + 2))) - 1;
+    };
+    if (open && !tuck) {
         for (int r = 0; r < p.orientations; ++r) {
             const Shape &shape = p.shape[r];
             for (int x = -shape.left; x + shape.right < W; ++x)
-                visit(shape, x, landing(s, shape, x, spawn));
+                visit(shape, x, landing(r, x, spawn));
         }
         return;
     }
-    if (!fits(s, p.shape[0], p.spawn, spawn)) return;
+    if (!legal(0, p.spawn, spawn)) return;
     uint64_t seen[4][W + 2]{};
     Pose queue[4 * (W + 2) * (H + 2)];
     int end = 0;
@@ -120,14 +145,14 @@ void rests(const State &s, const Piece &p, int spawn, bool straight, Visit visit
         for (int r = 0; r < (p.rotations ? 4 : 1); ++r) {
             const Shape &shape = p.shape[r];
             for (int x = -shape.left; x + shape.right < W; ++x)
-                push(r, x, landing(s, shape, x, spawn));
+                push(r, x, landing(r, x, spawn));
         }
     } else push(0, p.spawn, spawn);
     uint64_t locked[2][W]{};
     for (int head = 0; head < end; ++head) {
         auto [r, x, y] = queue[head];
         const Shape &shape = p.shape[r];
-        int gy = landing(s, shape, x, y);
+        int gy = landing(r, x, y);
         if (y != gy) push(r, x, gy);
         else if (p.orientations == 4) visit(shape, x, y);
         else {
@@ -137,13 +162,13 @@ void rests(const State &s, const Piece &p, int spawn, bool straight, Visit visit
             used |= bit;
         }
         for (int nx : {x - 1, x + 1})
-            if (fits(s, shape, nx, y)) push(r, nx, y);
+            if (legal(r, nx, y)) push(r, nx, y);
         constexpr int turns[] = {1, 3, 2};
         for (int d = 0; d < p.rotations; ++d) {
             int nr = (r + turns[d]) % 4;
             for (int k = 0; k < (d == 2 ? 6 : 5); ++k) {
                 auto [dx, dy] = shape.kicks[d][k];
-                if (fits(s, p.shape[nr], x + dx, y + dy)) {
+                if (legal(nr, x + dx, y + dy)) {
                     push(nr, x + dx, y + dy);
                     break;
                 }
@@ -332,7 +357,7 @@ struct Search {
         }
     }
 
-    void expand(const State &s, bool swap, bool straight) {
+    void expand(const State &s, bool swap, const Columns &cols) {
         int idx = s.cursor;
         if (swap && !hold_enabled) return;
         int held = s.hold;
@@ -345,7 +370,7 @@ struct Search {
             }
             std::swap(active, held);
         }
-        rests(s, rules.pieces[active], rules.spawn_y + s.raised, straight,
+        rests(s, rules.pieces[active], rules.spawn_y + s.raised, cols,
               [&](const Shape &shape, int x, int y) {
                   place(s, shape, x, y, idx, held, s.root);
               });
@@ -359,9 +384,9 @@ struct Search {
         bool wins = false;
     };
 
-    Drop best_drop(const State &s, int piece, bool straight) const {
+    Drop best_drop(const State &s, int piece, const Columns &cols) const {
         Drop best;
-        rests(s, rules.pieces[piece], rules.spawn_y + s.raised, straight,
+        rests(s, rules.pieces[piece], rules.spawn_y + s.raised, cols,
               [&](const Shape &shape, int x, int y) {
                   State child;
                   if (best.wins || !lock(s, shape, x, y, child)) return;
@@ -385,13 +410,13 @@ struct Search {
 
     // The second draw is still unknown when choosing the first drop.
     float followup(const State &s, int held, int draws) const {
-        bool straight = straight_only(s);
-        Drop known = best_drop(s, held, straight);
+        Columns cols(s);
+        Drop known = best_drop(s, held, cols);
         if (known.wins) return 0.f;
         float total = 0.f;
         for (int p = 0; p < 7; ++p) {
             if (!(draws & (1 << p))) continue;
-            Drop fresh = p == held ? known : best_drop(s, p, straight);
+            Drop fresh = p == held ? known : best_drop(s, p, cols);
             if (!fresh.wins) total += std::min(keeping(known, p), keeping(fresh, held));
         }
         return total / __builtin_popcount(draws);
@@ -410,14 +435,14 @@ struct Search {
             // Bound the stochastic extension, but never miss a proven
             // finish using the last visible piece anywhere in the beam.
             if (i >= 32 && unseen) break;
-            bool straight = straight_only(s);
-            Drop visible = best_drop(s, known, straight);
+            Columns cols(s);
+            Drop visible = best_drop(s, known, cols);
             if (visible.wins) return s.root;
             if (i >= 32) continue;
             float total = 0.f;
             for (int p = 0; p < 7; ++p) {
                 if (!(draws & (1 << p))) continue;
-                Drop fresh = p == known ? visible : best_drop(s, p, straight);
+                Drop fresh = p == known ? visible : best_drop(s, p, cols);
                 float value = -1.f; // win conditional on this draw
                 if (!fresh.wins) {
                     bool use_known = keeping(visible, p) < keeping(fresh, known);
@@ -488,9 +513,9 @@ struct Search {
             cutoff = std::numeric_limits<float>::infinity();
             if (depth == horizon) return expected(draws, n_moves, best);
             for (const auto &s : beam) {
-                bool straight = straight_only(s);
-                expand(s, false, straight);
-                expand(s, true, straight);
+                Columns cols(s);
+                expand(s, false, cols);
+                expand(s, true, cols);
                 if (win >= 0) return win;
             }
         }
