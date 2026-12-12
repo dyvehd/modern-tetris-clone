@@ -122,6 +122,7 @@ class Obs:
     stack: int = 9  # the env's cheese_rows cap (Jstris: 9)
     hold_enabled: bool = True
     refill_on_clear: bool = False
+    messiness: float = 100.0  # public hole-change probability, in percent
 
     def placements(self) -> list[Placement]:
         """Every reachable resting placement of the active piece."""
@@ -182,6 +183,7 @@ def _observe(game: Game, env: CheeseEnv) -> Obs:
         stack=env.stack,
         hold_enabled=env.hold_enabled,
         refill_on_clear=env.refill_on_clear,
+        messiness=env.messiness,
     )
 
 

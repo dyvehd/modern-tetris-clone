@@ -70,6 +70,25 @@ def test_single_preview_preserves_two_piece_finish():
     assert result.won and result.pieces == 2
 
 
+def test_refill_forecast_averages_only_possible_holes():
+    # Four cells on the left, over cheese whose hole is on the right.
+    # Under those four cells the pocket needs two pieces instead of one.
+    env = CheeseEnv(level=2, stack=1)
+    game = cheese_start(env, 35, 9)
+    game.tick()
+    agent = BoreAgent(width=8)
+    target = tuple((38, x) for x in range(4))
+
+    def cost(settings):
+        obs = replace(_observe(game, settings), active=PieceType.I)
+        _, moves, costs = agent.analyze(obs)
+        return next(c for (p, hold), c in zip(moves, costs) if not hold and p.cells == target)
+
+    visible = cost(replace(env, messiness=50.0))
+    assert cost(env) - visible == pytest.approx(4 / 9, abs=1e-5)
+    assert cost(replace(env, level=1)) == pytest.approx(cost(replace(env, level=1, messiness=50.0)))
+
+
 def test_no_hold_no_half_turn_and_immediate_refill():
     env = CheeseEnv(level=4, stack=2, previews=2, refill_on_clear=True, hold_enabled=False, allow_180=False)
     result = run_episode(BoreAgent(width=32), env, 13, navigate=True)

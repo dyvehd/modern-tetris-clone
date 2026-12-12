@@ -49,7 +49,7 @@ For each possible first draw, Bore compares using it with using the known piece.
 
 The order of decisions matters. For a given first move, Bore takes the best available continuation **for each possible reveal**, then averages those costs. Only then does it compare first moves. This rewards flexibility without letting the bot change its first move after learning the draw. Later hypothetical placements use a greedy approximation, not an exhaustive game tree.
 
-Garbage uncertainty is handled differently. Bore accounts for how far a refill raises the field, but doesn't invent hole positions or credit clears of hidden rows. This is a limitation of the evaluation, especially in long races.
+The benchmark version tracked how far refills raise the field, but did not model the cost of covering their holes. The [subsequent refill experiment](#forecasting-the-next-garbage-hole) changed that estimate without giving Bore credit for clearing unseen rows.
 
 ## What the experiments established
 
@@ -84,8 +84,28 @@ python examples/bore_match.py --band 770000000 --episodes 48 --workers 6 > bore-
 
 The [runner](../examples/bore_match.py) uses `band + 1000 * level + i` for `i` from 0 to 47. It writes each pair and a summary per distance. Its difference is **Bore minus Blockfish**, the opposite sign from pieces saved above. To compare a new candidate, keep this band for regression checks and choose a new band before testing for improvement. Report failures and paired uncertainty, not just the best mean across trials.
 
+## Forecasting the next garbage hole
+
+The next hole at 100% messiness is uniformly distributed over the nine columns other than the last hole. Bore uses the **bottom garbage row at the time of the decision** as the anchor, even if a simulated placement clears it. If the observation contains no garbage, Bore uses all ten columns. It never reads the garbage generator. Other messiness settings retain the original height-only treatment of future rows.
+
+The new estimate applies only when more garbage is due and a search position has **at most two known garbage rows left**. For each possible next hole, ask how many pieces the packing heuristic would charge if a row with that hole were appended. Average those costs and subtract one ordinary garbage transition so positions on either side of the cutoff are comparable. The implementation groups holes that force the same set of blocking rows to clear. It doesn't add rows to the simulated board or assume a hypothetical dig is a win.
+
+For example, consider a horizontal I covering the leftmost four columns directly above one garbage row with its hole at the far right. Four of the nine next holes would force that I's row to be filled. Filling its six gaps plus the current hole needs at least two pieces rather than one. The forecast adds **4/9** to the packing cost.
+
+We also tried applying this estimate at every depth regardless of remaining rows, scoring likely conflicts over multiple refills, and searching hypothetical refilled boards. None gave a reliable improvement. The two-row cutoff limits the estimate to blockers that are less likely to disappear before the refill matters.
+
+### Paired comparison with the previous Bore
+
+Both versions used width 384 and replayed inputs. After selecting the cutoff, we ran 96 pairs per distance on band `549000000` and replicated on 256 new pairs per distance on band `553000000`. Both bots cleared every race. The table reports the **replication only**; positive savings favor the forecast. Intervals use the paired sample standard error and a 95% Student t interval. [Counts for both runs](bore-refill.csv).
+
+| Goal | Previous Bore | With forecast | Mean pieces saved (95% interval) | Fewer / same / more |
+|---|---:|---:|---:|---:|
+| 18L | 32.09 | 32.06 | 0.03 (−0.12–0.18) | 36 / 184 / 36 |
+| 100L | 189.79 | 188.88 | 0.91 (0.12–1.70) | 126 / 31 / 99 |
+
+The evidence supports a small gain on 100L, not a measurable gain on 18L. These are not the Blockfish seeds. To repeat the comparison, build each revision's native library alongside its matching Python binding (the native interface changed). Run the head-to-head command above separately for the previous Bore (`2cc4b91b24`) and the forecast version, using `--band 553000000 --episodes 256`. Compare the two `bore` columns by level and seed, not the differences against Blockfish.
+
 ## Next experiments
 
-1. **Model future garbage.** Compare the current height-only estimate with a small sample of possible refill holes conditioned on public messiness rules. Share samples across candidate moves and never read the engine's future holes. Measure 100L first.
-2. **Learn differences between moves.** From the same observation, play several alternatives against matched hypothetical futures. Train a small ranking model on their relative piece costs, keeping the current search as a baseline. Evaluate complete races, not just prediction error.
-3. **Separate search quality from compute.** Compare challengers both at their intended settings and at similar CPU time per decision. Keep a fresh paired confirmation set outside tuning.
+1. **Learn differences between moves.** From the same observation, play several alternatives against matched hypothetical futures. Train a small ranking model on their relative piece costs, keeping the current search as a baseline. Evaluate complete races, not just prediction error.
+2. **Separate search quality from compute.** Compare challengers both at their intended settings and at similar CPU time per decision. Keep a fresh paired confirmation set outside tuning.

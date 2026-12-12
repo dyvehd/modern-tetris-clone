@@ -191,6 +191,7 @@ struct Search {
     int win = -1;
     float *root_costs;
     int clean_suffix = H;
+    int refill_holes = 0;
     float cutoff = std::numeric_limits<float>::infinity();
     static constexpr float reserve[] = {1.f, .4f, .4f, -.5f, 0.f, .25f, 0.f};
 
@@ -219,11 +220,26 @@ struct Search {
         }
     }
 
+    static int pocket_cost(const Row *pending, int first, int size, int slack) {
+        int needed = 0;
+        int space = full ^ pending[first];
+        while (space) {
+            int low = space & -space;
+            int run = space & ~(space + low);
+            int area = 0;
+            for (int i = first; i < size; ++i)
+                area += __builtin_popcount(run & ~pending[i]);
+            needed += (area + 3) / 4;
+            space ^= run;
+        }
+        return std::max(1, needed - slack);
+    }
+
     // Keep a stack of rows with nested gaps. When a new gap is covered,
     // all blockers down to it must be cleared first. Inside that band each
     // connected pocket starts in the widest (uppermost) row. Even in the
     // relaxed packing problem a piece cannot fill two separate pockets.
-    int packing(const State &s) const {
+    float packing(const State &s) const {
         const int tail = std::max(clean_suffix, H - s.cheese);
         Row pending[H];
         int size = 0, cost = 0, slack = 0;
@@ -232,23 +248,28 @@ struct Search {
             int first = size;
             while (first && (pending[first - 1] & gaps)) --first;
             if (first < size) {
-                int needed = 0;
-                int space = full ^ pending[first];
-                while (space) {
-                    int low = space & -space;
-                    int run = space & ~(space + low);
-                    int area = 0;
-                    for (int i = first; i < size; ++i)
-                        area += __builtin_popcount(run & ~pending[i]);
-                    needed += (area + 3) / 4;
-                    space ^= run;
-                }
-                cost += std::max(1, needed - slack);
+                cost += pocket_cost(pending, first, size, slack);
                 ++slack;
                 size = first;
             }
             pending[size++] = s.board[y];
             if (y >= tail && size == 1) return cost + H - y - 1;
+        }
+        if (refill_holes && s.cheese <= 2) {
+            // Average one hypothetical row without building nine boards.
+            // Each possible hole forces a suffix of blockers to clear.
+            // Group holes that pop the same suffix, from bottom to top.
+            int total = 0, holes = refill_holes;
+            for (int i = size - 1; i >= 0 && holes; --i) {
+                holes &= pending[i];
+                int group = i ? holes & ~pending[i - 1] : holes;
+                if (group)
+                    total += __builtin_popcount(group) * pocket_cost(pending, i, size, slack);
+            }
+            // Subtract the normal one-pocket transition so the forecast
+            // and the visible-only estimate use the same baseline.
+            int choices = __builtin_popcount(refill_holes);
+            return cost + float(total - choices) / choices;
         }
         return cost;
     }
@@ -566,13 +587,18 @@ struct Search {
 };
 } // namespace
 
-extern "C" int bore_search(const int8_t *rules, const Row *rows, const int8_t *queue,
-                           int count, int hold, int hold_enabled, int cheese, int remaining,
-                           int stack, int refill, const int8_t *moves, int n_moves,
-                           int width, const float *weights, float *root_costs, int draws) {
+extern "C" int bore_decide_move(const int8_t *rules, const Row *rows, const int8_t *queue,
+                                int count, int hold, int hold_enabled, int cheese, int remaining,
+                                int stack, int refill, const int8_t *moves, int n_moves,
+                                int width, const float *weights, float *root_costs,
+                                int draws, int always_change_hole) {
     try {
         Search search{Rules(rules), queue, count, remaining - cheese, stack, width,
                       bool(refill), bool(hold_enabled), {}, weights, {}, {}, -1, root_costs};
+        // At 100% messiness, exclude the bottom visible hole. If the
+        // stack is empty there is no public anchor. Keep the distribution
+        // fixed even when a simulated move clears the last visible row.
+        if (always_change_hole && remaining > cheese) search.refill_holes = cheese ? rows[H - 1] : full;
         State start{};
         std::copy_n(rows, H, start.board.begin());
         while (start.top < H && !rows[start.top]) ++start.top;

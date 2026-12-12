@@ -198,6 +198,7 @@ class NativeBeamBackend(Backend):
             pieces_placed=game.pieces_placed,
             allow_180=True,
             stack=stack,
+            messiness=game.cfg.cheese_messiness,
         )
         import time
 
@@ -964,6 +965,7 @@ class BoreBackend(Backend):
         env = CheeseEnv(
             level=cfg.goal_lines,
             stack=cfg.cheese_rows,
+            messiness=cfg.cheese_messiness,
             hold_enabled=cfg.hold_enabled,
             refill_on_clear=cfg.cheese_refill_on_clear,
         )

@@ -66,11 +66,11 @@ class BoreAgent(BaseAgent):
         self.width = width
         self._weights = _Weights(*(weights if weights is not None else FINISH_WEIGHTS))
         self._cruise = _Weights(*CRUISE_WEIGHTS) if weights is None else self._weights
-        self._search = C.CDLL(str(_LIBRARY)).bore_search
+        self._search = C.CDLL(str(_LIBRARY)).bore_decide_move
         byte_p = C.POINTER(C.c_int8)
         self._search.argtypes = [
             byte_p, C.POINTER(C.c_uint16), byte_p, *([C.c_int] * 7),
-            byte_p, C.c_int, C.c_int, C.POINTER(C.c_float), C.POINTER(C.c_float), C.c_int,
+            byte_p, C.c_int, C.c_int, C.POINTER(C.c_float), C.POINTER(C.c_float), C.c_int, C.c_int,
         ]
         self._search.restype = C.c_int
 
@@ -106,7 +106,7 @@ class BoreAgent(BaseAgent):
             _RULES[obs.allow_180], (C.c_uint16 * FIELD_H)(*obs.rows), queue, len(queue),
             -1 if obs.hold is None else obs.hold, obs.hold_enabled, obs.cheese_on_board,
             remaining, obs.stack, obs.refill_on_clear, targets, len(moves), self.width, weights, costs,
-            _draw_mask(obs),
+            _draw_mask(obs), obs.messiness == 100.0,
         )
         if index == -2:
             raise MemoryError("Bore beam allocation failed")
