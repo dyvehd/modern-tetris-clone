@@ -40,7 +40,7 @@ function listen() {
       s.modal ||
       e.metaKey ||
       e.altKey ||
-      (e.ctrlKey && e.code !== 'KeyZ') ||
+      (e.ctrlKey && e.code !== 'KeyZ' && e.code !== 'KeyY') ||
       e.target instanceof HTMLInputElement ||
       e.target instanceof HTMLSelectElement
     )

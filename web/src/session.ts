@@ -26,12 +26,19 @@ export const commands = {
   hint: 'Temporary hint',
   step: 'Down one',
   undo: 'Undo',
+  redo: 'Redo',
   pause: 'Pause',
   restart: 'Restart',
 }
 export type Command = keyof typeof commands
 export type Keys = Record<Command, string>
-export const bindings: Keys = { ...config.keys, hint: 'backquote', step: 'period', undo: 'ctrl+z' }
+export const bindings: Keys = {
+  ...config.keys,
+  hint: 'backquote',
+  step: 'period',
+  undo: 'ctrl+z',
+  redo: 'ctrl+y',
+}
 const names: Record<string, string> = {
   ArrowLeft: 'left',
   ArrowRight: 'right',
@@ -57,6 +64,7 @@ const names: Record<string, string> = {
 }
 export function keyName(e: KeyboardEvent) {
   if (e.ctrlKey && e.code === 'KeyZ') return 'ctrl+z'
+  if (e.ctrlKey && e.code === 'KeyY') return 'ctrl+y'
   return (
     names[e.code] ??
     e.code
@@ -103,6 +111,7 @@ export type Settings = typeof initial
 export type Turn = {
   before: Game
   undoBefore?: Game
+  after: Game
   played: Move
   lines: number
   digs: number
@@ -126,6 +135,9 @@ export class Session {
   game = createGame()
   start = structuredClone(this.game)
   history: Turn[] = []
+  private sessions: Turn[][] = [this.history]
+  private sessionIndex = 0
+  private redoStack: { turn: Turn; session: number }[] = []
   review = -1
   alternative = false
   replaying = false
@@ -279,9 +291,15 @@ export class Session {
     } else this.ask()
   }
   restart(goal = this.game.goal) {
+    this.redoStack.length = 0
+    this.sessions.length = this.sessionIndex + 1
+    if (this.history.length) {
+      this.sessions.push([])
+      this.sessionIndex = this.sessions.length - 1
+      this.history = this.sessions[this.sessionIndex]
+    }
     this.game = createGame(goal)
     this.start = structuredClone(this.game)
-    this.history = []
     this.ticks = this.clock = 0
     this.review = -1
     this.message = this.error = ''
@@ -303,8 +321,13 @@ export class Session {
     this.update()
   }
   undo() {
+    while (!this.history.length && this.sessionIndex > 0) {
+      this.sessionIndex--
+      this.history = this.sessions[this.sessionIndex]
+    }
     const previous = this.history.pop()
     if (!previous) return
+    this.redoStack.push({ turn: previous, session: this.sessionIndex })
     this.start = previous.undoBefore ?? previous.before
     this.game = structuredClone(this.start)
     this.ticks = this.history.at(-1)?.tick ?? 0
@@ -312,6 +335,22 @@ export class Session {
     this.seek(-1)
     this.message = ''
     this.audio.play('undo')
+    this.resetPiece()
+    this.update()
+  }
+  redo() {
+    const entry = this.redoStack.pop()
+    if (!entry) return
+    this.sessionIndex = entry.session
+    this.history = this.sessions[this.sessionIndex]
+    this.history.push(entry.turn)
+    this.start = entry.turn.after
+    this.game = structuredClone(entry.turn.after)
+    this.ticks = entry.turn.tick
+    this.paused = false
+    this.seek(-1)
+    this.message = ''
+    this.audio.play(entry.turn.lines ? 'clear' : 'drop')
     this.resetPiece()
     this.update()
   }
@@ -357,23 +396,28 @@ export class Session {
     }
     const played: Move = { ...g.piece, y: landing(g.rows, g.piece), swap: !g.canHold }
     g.piece = played
+    const locked = lock(g)
+    const after = structuredClone(g)
     const turn: Turn = {
       before: this.repeatHold?.before ?? this.start,
       undoBefore: this.repeatHold ? this.start : undefined,
+      after,
       played,
       tick: this.ticks,
       auto: !!botMove,
       best: this.repeatHold ? this.repeatHold.best : this.original,
       bot: this.settings.bot,
-      ...lock(g),
+      ...locked,
     }
+    this.redoStack.length = 0
+    this.sessions.length = this.sessionIndex + 1
     this.history.push(turn)
     this.audio.play(g.over ? (g.left ? 'lose' : 'win') : turn.lines ? 'clear' : 'drop')
     this.message = ''
     this.feedback = undefined
     this.feedbackTurn = this.settings.flash && !turn.auto ? turn : undefined
     if (this.settings.grades || this.feedbackTurn) this.rate(turn, this.settings.retry)
-    this.start = structuredClone(g)
+    this.start = after
     this.resetPiece()
     if (g.over) this.auto = false
     this.update()
@@ -413,6 +457,10 @@ export class Session {
     }
     if (cmd === 'undo') {
       this.undo()
+      return
+    }
+    if (cmd === 'redo') {
+      this.redo()
       return
     }
     if (cmd === 'hint') {

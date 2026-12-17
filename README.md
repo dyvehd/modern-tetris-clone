@@ -23,7 +23,9 @@ Open Settings in the upper right. Under **Display**, hide the side panels or ena
 **Focus mode** centers the board, including Hold, Next and live stats.
 Board zoom ranges from 50% to 200% and stops at the available space.
 Use the faint Settings icon in the upper right to restore your layout.
-Undo, pause and restart use key bindings.
+Undo, pause and restart use key bindings. After restarting, Undo returns
+to the game you just left, one placement back. Redo (Ctrl+Y) reapplies
+undone placements.
 **Display** adjusts grid, playfield and landing shadow opacity, board zoom,
 and a local background image with visibility and blur controls.
 **Flint** (default) searches ahead for efficient digs. **Intuitive**
