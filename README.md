@@ -1,9 +1,62 @@
 # Modern Tetris Clone
 
 A Tetris Guideline clone aimed at *Jstris*-style rules (TETR.IO / Puyo Puyo
-Tetris as secondary references), built with **pygame-ce**.
+Tetris as secondary references), with a browser cheese trainer.
 
-The architecture is split for later **Tetris AI development**:
+## Play in a browser
+
+Requires Node 22.12+ or 24, Python 3.11+, and Zig 0.14.1. From the repo root:
+
+```bash
+uv pip install --target tmp/web-sdk ziglang==0.14.1   # skip if zig is on PATH
+cd web
+npm ci
+npm run dev
+```
+
+`npm run build` produces a static `web/dist/` site. Serve it over HTTP(S);
+the game and bot run in the browser. The build uses your desktop bindings,
+DAS, ARR and SDF as initial defaults. In **Controls**, drag a slider or type
+a value. SDF is 1–40 rows per second or 41 for instant soft drop.
+**Infinite hold** (off by default) lets you swap pieces repeatedly before locking.
+Open Settings in the upper right. Under **Display**, hide the side panels or enable Focus mode.
+**Focus mode** centers the board, including Hold, Next and live stats.
+Board zoom ranges from 50% to 200% and stops at the available space.
+Use the faint Settings icon in the upper right to restore your layout.
+Undo, pause and restart use key bindings.
+**Display** adjusts grid, playfield and landing shadow opacity, board zoom,
+and a local background image with visibility and blur controls.
+**Flint** (default) searches ahead for efficient digs. **Intuitive**
+predicts the most likely reachable placement using a model trained on human
+games. The selected coach drives hints, bot play and move comparisons.
+Choose **Auto play** to watch the coach or **Step** for one placement.
+Race length offers **10L**, **18L**, **100L**, **Infinite**, or a custom line count.
+Scroll **Moves** to browse the full current game.
+Select an entry in **Moves** to compare it with the coach. Restarting
+clears the move history. Grades are
+provisional: search costs are not measured losses in pieces. **On-board grade**
+briefly shows your rating after a hard drop or a timed lock. Toggle it in Coach.
+Turn on **Idle placement hint** in Coach to show the current recommendation
+after a delay without locking a piece. The delay defaults to 5 seconds.
+Press **backquote** for a temporary hint even when placement hints are off.
+The first press starts calculating later placements in the background.
+Repeated presses reveal one more placement and reset the 4.5-second timer.
+The plan stops before an unknown refill or when the visible pieces run out.
+
+**Skins & audio** accepts static Jstris 9-tile sheets, 12-tile TETR.IO PLUS
+strips, square atlases and connected sheets. Choose the format manually if
+the dimensions are ambiguous. Import individual sounds, or a ZIP with
+`move`, `rotate`, `hold`, `drop`, `clear`, `win`, `lose` and `undo` audio
+files (WAV, MP3 or other browser-supported formats). Missing cues use
+Interface sounds. Hold and Undo are silent unless you supply sounds for them.
+Imports are stored locally, not uploaded.
+
+Included community assets: [GDlike](https://github.com/MianSoft/gdlike-skin-tetr.io)
+by NitenTeria and MianSoft (MIT), [Mars HD](https://github.com/mjanetmars/skins4jstris)
+by MarsCat (Unlicense), and [Interface Sounds](https://kenney.nl/assets/interface-sounds)
+by Kenney (CC0).
+
+## Desktop client and Python engine
 
 ```
 ┌────────────────────────────┐

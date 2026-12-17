@@ -1139,7 +1139,9 @@ extern "C" int bore_search_basalt(const int8_t *rules, const Row *rows, const in
                                 int width, const float *weights, float *root_costs,
                                 int draws, int always_change_hole, float *statistics,
                                 Pruning *pruning, int residue_limit, int strategy) {
+#if defined(__cpp_exceptions)
     try {
+#endif
         Search search{Rules(rules), queue, count, remaining - cheese, stack, width,
                       bool(refill), bool(hold_enabled), {}, weights, {}, {}, -1, root_costs};
         search.statistics = statistics;
@@ -1156,7 +1158,9 @@ extern "C" int bore_search_basalt(const int8_t *rules, const Row *rows, const in
         start.hold = hold;
         start.cheese = cheese;
         return search.run(start, moves, n_moves, draws);
+#if defined(__cpp_exceptions)
     } catch (const std::bad_alloc &) {
         return -2;
     }
+#endif
 }

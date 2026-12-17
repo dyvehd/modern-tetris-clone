@@ -25,3 +25,9 @@ bots/build/
 bots/fusion-shim/target/
 bots/blockfish-shim/target/
 tmp
+
+# Browser builds
+web/node_modules/
+web/dist/
+web/public/flint.wasm
+web/src/generated.json
