@@ -12,7 +12,7 @@ import {
   type Move,
   type Motion,
 } from './engine'
-import { bots, flint, HintPlan, type Grade, type Job, type PlanStep, type Reply } from './search'
+import { bots, flint, gradeLabels, HintPlan, type Grade, type Job, type PlanStep, type Reply } from './search'
 import { AudioBank, builtins } from './skins'
 
 export const commands = {
@@ -99,6 +99,7 @@ export const initial = {
   flash: true,
   grades: true,
   retry: false,
+  retryOn: ['Mistake', 'Blunder'] as string[],
   skin: builtins[0],
   sound: 'Interface',
   volume: 0.42,
@@ -132,6 +133,9 @@ if (preferences.skin === 'GDlike · Dusk') delete preferences.skin
 if (!Object.hasOwn(bots, preferences.bot)) preferences.bot = flint
 for (const k of ['grid', 'ghost'] as const)
   if (typeof preferences[k] === 'boolean') preferences[k] = preferences[k] ? initial[k] : 0
+if (Array.isArray(preferences.retryOn))
+  preferences.retryOn = gradeLabels.filter((label: string) => preferences.retryOn.includes(label))
+else delete preferences.retryOn
 
 export class Session {
   settings: Settings = { ...initial, ...preferences, keys: { ...bindings, ...preferences.keys } }
@@ -392,7 +396,7 @@ export class Session {
           this.settings.retry &&
           !turn.auto &&
           this.review === -1 &&
-          ['Mistake', 'Blunder'].includes(turn.grade!.label)
+          this.settings.retryOn.includes(turn.grade!.label)
         ) {
           this.undo()
           this.message = `${turn.grade!.label} · Try again`

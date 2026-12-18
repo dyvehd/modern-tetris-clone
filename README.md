@@ -112,7 +112,8 @@ finish line: your result is time survived until top-out. Pause stops the clock.
 the original empty board if you undo the first placement. The same cheese
 holes will repeat, but elapsed time and the countdown to the next row keep
 running. With **Move ratings** enabled, the web trainer's **Retry mistakes**
-uses the same undo for manual moves rated Mistake or Blunder.
+uses the same undo for manual moves. **Retry on...** chooses which ratings
+trigger it, from Brilliant through Blunder (default: Mistake and Blunder).
 
 Flint waits when there is no cheese, then digs at the selected playback
 speed. Try 2–3 PPS. Each rise refreshes the advice. You can still request

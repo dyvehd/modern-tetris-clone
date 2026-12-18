@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   ArrowLeft,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Layers3,
@@ -15,7 +16,7 @@ import '@fontsource/barlow-condensed/latin-700.css'
 import '@fontsource-variable/inter/wght.css'
 import './style.css'
 import { Session, commandFor, keyName, maxPlayback } from './session'
-import { bots } from './search'
+import { bots, gradeLabels } from './search'
 import { Board, Mini } from './Board'
 import { SettingsDialog, Switch, useLibrary } from './Settings'
 import type { Sheet } from './skins'
@@ -24,6 +25,70 @@ const s = new Session()
 const coachOptions = Object.entries(bots)
 const racePresets = [10, 18, 100]
 const maxRaceLines = 1_000_000
+function RetryOn({ cfg }: { cfg: Session['settings'] }) {
+  const [open, setOpen] = useState(false)
+  const root = useRef<HTMLDivElement>(null)
+  const toggle = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (!cfg.grades) setOpen(false)
+  }, [cfg.grades])
+  useEffect(() => {
+    if (!open) return
+    function outside(e: PointerEvent) {
+      if (!root.current?.contains(e.target as Node)) setOpen(false)
+    }
+    function escape(e: KeyboardEvent) {
+      if (e.key !== 'Escape') return
+      setOpen(false)
+      toggle.current?.focus()
+    }
+    window.addEventListener('pointerdown', outside)
+    window.addEventListener('keydown', escape)
+    return () => {
+      window.removeEventListener('pointerdown', outside)
+      window.removeEventListener('keydown', escape)
+    }
+  }, [open])
+  const selected = gradeLabels.filter((label) => cfg.retryOn.includes(label))
+  const summary =
+    selected.length === gradeLabels.length ? 'All' : selected.length ? selected.join(', ') : 'None'
+  function toggleLabel(label: (typeof gradeLabels)[number], checked: boolean) {
+    const next = checked ? [...cfg.retryOn, label] : cfg.retryOn.filter((x) => x !== label)
+    s.configure({ retryOn: gradeLabels.filter((x) => next.includes(x)) })
+  }
+  return (
+    <div className="retry-on" ref={root}>
+      <button
+        ref={toggle}
+        className="row"
+        aria-expanded={open}
+        aria-controls="retry-on-menu"
+        disabled={!cfg.grades}
+        onClick={() => setOpen(!open)}
+      >
+        <span>Retry on...</span>
+        <span className="retry-summary" title={selected.length ? selected.join(', ') : 'None'}>
+          <span>{summary}</span>
+          <ChevronDown />
+        </span>
+      </button>
+      {open && cfg.grades && (
+        <div className="retry-menu" id="retry-on-menu" role="group" aria-label="Retry on...">
+          {gradeLabels.map((label) => (
+            <label key={label}>
+              <input
+                type="checkbox"
+                checked={cfg.retryOn.includes(label)}
+                onChange={(e) => toggleLabel(label, e.currentTarget.checked)}
+              />
+              <span className={label}>{label}</span>
+            </label>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
 function listen(render: () => void) {
   // A fast coach can lock several pieces between paints. Keep all the
   // turns in history but draw only the latest state on the next frame.
@@ -427,6 +492,7 @@ function App() {
                   on={cfg.retry}
                   change={() => s.configure({ retry: !cfg.retry })}
                 />
+                <RetryOn cfg={cfg} />
               </>
             )}
             <div className="speed">

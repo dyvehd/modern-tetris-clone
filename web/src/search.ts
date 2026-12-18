@@ -6,6 +6,16 @@ import { cells as pieceCells, fits, key, placements, spawn, type Move, type Obse
 export const flint = 2
 const intuitive = 5
 export const bots: Record<number, string> = { [flint]: 'Flint', [intuitive]: 'Intuitive' }
+export const gradeLabels = [
+  'Brilliant',
+  'Great',
+  'Best',
+  'Excellent',
+  'Good',
+  'Inaccuracy',
+  'Mistake',
+  'Blunder',
+] as const
 type Native = WebAssembly.Exports & {
   memory: WebAssembly.Memory
   _initialize(): void
