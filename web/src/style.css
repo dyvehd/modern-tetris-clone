@@ -48,6 +48,40 @@ p {
 .focus .floating-settings:is(:hover, :focus-visible) {
   opacity: 1;
 }
+.floating-changelog {
+  position: fixed;
+  z-index: 1;
+  right: 12px;
+  bottom: 12px;
+  padding: 10px 13px;
+  border-color: var(--line);
+  background: #0009;
+  color: #deddec;
+  font: 700 15px/1 var(--display);
+  letter-spacing: 0.025em;
+}
+.floating-changelog svg {
+  width: 18px;
+  height: 18px;
+  color: var(--purple);
+}
+.floating-changelog .unseen-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #59e391;
+  box-shadow: 0 0 0 2px #0a0a12;
+}
+.focus .floating-changelog {
+  opacity: 0.15;
+  transition: opacity 0.15s;
+}
+.focus .floating-changelog:is(:hover, :focus-visible) {
+  opacity: 1;
+}
 .wallpaper {
   position: fixed;
   inset: 0;
@@ -686,6 +720,54 @@ dialog .row {
 dialog h3 {
   margin: 22px 0 12px;
   color: #c8b7ff;
+}
+.changelog-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  width: min(92vw, 560px);
+  max-height: min(82svh, 700px);
+  padding: 0;
+  overflow: hidden;
+}
+.changelog-dialog .changelog-head {
+  flex: none;
+  margin: 0;
+  padding: 18px 24px;
+  border-bottom: 1px solid var(--line);
+}
+.changelog-dialog .changelog-head button {
+  padding: 7px;
+}
+.changelog-dialog .changelog-body {
+  overflow-y: auto;
+  padding: 2px 24px 24px;
+  scrollbar-width: thin;
+}
+.changelog-dialog .changelog-release h3 {
+  margin: 20px 0 10px;
+  color: #c8b7ff;
+  font: 700 19px/1.1 var(--display);
+  letter-spacing: 0.025em;
+}
+.changelog-dialog .changelog-release:first-child h3 {
+  margin-top: 18px;
+}
+.changelog-dialog hr {
+  margin: 22px 0 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+.changelog-dialog ul {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding-left: 18px;
+  color: #deddec;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.changelog-dialog li::marker {
+  color: var(--purple);
 }
 .slider {
   display: grid;

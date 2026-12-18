@@ -18,6 +18,7 @@ import './style.css'
 import { Session, commandFor, keyName, maxPlayback } from './session'
 import { bots, gradeLabels } from './search'
 import { Board, Mini } from './Board'
+import { Changelog } from './Changelog'
 import { SettingsDialog, Switch, useLibrary } from './Settings'
 import type { Sheet } from './skins'
 
@@ -298,6 +299,7 @@ function App() {
         onClick={() => settings('Display')}>
         <Settings2 />
       </button>
+      <Changelog session={s} />
       <main>
         <div className="stage">
           {library.skin ? (
