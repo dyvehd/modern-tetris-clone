@@ -30,4 +30,5 @@ tmp
 web/node_modules/
 web/dist/
 web/public/flint.wasm
+web/public/flint-simd.wasm
 web/src/generated.json

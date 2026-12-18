@@ -14,7 +14,7 @@ import {
 import '@fontsource/barlow-condensed/latin-700.css'
 import '@fontsource-variable/inter/wght.css'
 import './style.css'
-import { Session, commandFor, keyName } from './session'
+import { Session, commandFor, keyName, maxPlayback } from './session'
 import { bots } from './search'
 import { Board, Mini } from './Board'
 import { SettingsDialog, Switch, useLibrary } from './Settings'
@@ -24,7 +24,14 @@ const s = new Session()
 const coachOptions = Object.entries(bots)
 const racePresets = [10, 18, 100]
 const maxRaceLines = 1_000_000
-function listen() {
+function listen(render: () => void) {
+  // A fast coach can lock several pieces between paints. Keep all the
+  // turns in history but draw only the latest state on the next frame.
+  let pending = false
+  function change() {
+    pending = s.liveMax
+    if (!pending) render()
+  }
   let last = performance.now(),
     frame = 0
   function loop(now: number) {
@@ -32,6 +39,10 @@ function listen() {
     while (now - last >= 1000 / 60) {
       s.tick()
       last += 1000 / 60
+    }
+    if (pending) {
+      pending = false
+      render()
     }
     frame = requestAnimationFrame(loop)
   }
@@ -61,11 +72,13 @@ function listen() {
     s.release()
   }
   frame = requestAnimationFrame(loop)
+  window.addEventListener('trainer-change', change)
   window.addEventListener('keydown', down)
   window.addEventListener('keyup', up)
   window.addEventListener('blur', blur)
   return () => {
     cancelAnimationFrame(frame)
+    window.removeEventListener('trainer-change', change)
     window.removeEventListener('keydown', down)
     window.removeEventListener('keyup', up)
     window.removeEventListener('blur', blur)
@@ -144,11 +157,7 @@ function App() {
     Number.isFinite(s.game.goal) ? String(s.game.goal) : '100',
   )
   const library = useLibrary(s)
-  useEffect(listen, [])
-  useEffect(() => {
-    window.addEventListener('trainer-change', render)
-    return () => window.removeEventListener('trainer-change', render)
-  }, [])
+  useEffect(() => listen(render), [])
   function settings(tab: string) {
     s.release()
     s.modal = !!tab
@@ -398,13 +407,13 @@ function App() {
                 id="rate"
                 type="range"
                 min="0.5"
-                max="8"
+                max="20.5"
                 step="0.5"
-                value={cfg.pps}
-                onChange={(e) => s.configure({ pps: +e.target.value })}
+                value={Math.min(cfg.pps, 20.5)}
+                onChange={(e) => s.configure({ pps: +e.target.value > 20 ? maxPlayback : +e.target.value })}
                 onPointerUp={(e) => e.currentTarget.blur()}
               />
-              <b>{cfg.pps.toFixed(1)} PPS</b>
+              <b>{cfg.pps > 20 ? 'Max' : `${cfg.pps.toFixed(1)} PPS`}</b>
             </div>
             <div className="pair">
               <button

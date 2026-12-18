@@ -48,16 +48,19 @@ def build():
         export_models(ROOT / 'tmp/intuition')
 
     bore = ROOT / 'bots/bore'
-    wasm = HERE / 'public/flint.wasm'
     inputs = [Path(__file__), bore / 'intuition.cpp', bore / 'search.cpp', bore / 'fast.h']
-    if wasm.exists() and all(p.stat().st_mtime <= wasm.stat().st_mtime for p in inputs):
-        return
     zig = os.environ.get('ZIG') or shutil.which('zig') or ROOT / 'tmp/web-sdk/ziglang/zig'
     exports = ['malloc', 'bore_search_basalt', 'intuition_choices', 'intuition_line']
-    subprocess.run([zig, 'c++', '-target', 'wasm32-wasi', '-mexec-model=reactor', '-std=c++17',
-                    '-O3', '-DNDEBUG', '-fno-exceptions', '-Wl,-z,stack-size=2097152',
-                    '-Wl,--strip-all', *(f'-Wl,--export={s}' for s in exports),
-                    bore / 'intuition.cpp', '-o', wasm], check=True)
+    exports.extend(['flint_batch', 'flint_offset', 'flint_run', 'flint_finish'])
+    exports.extend(['layer_data', 'layer_size', 'layer_end', 'layer_part', 'layer_expand', 'layer_merge'])
+    for filename, flags in [('flint.wasm', []), ('flint-simd.wasm', ['-msimd128'])]:
+        wasm = HERE / 'public' / filename
+        if wasm.exists() and all(p.stat().st_mtime <= wasm.stat().st_mtime for p in inputs):
+            continue
+        subprocess.run([zig, 'c++', '-target', 'wasm32-wasi', *flags, '-mexec-model=reactor',
+                        '-std=c++17', '-O3', '-DNDEBUG', '-fno-exceptions', '-Wl,-z,stack-size=2097152',
+                        '-Wl,--strip-all', *(f'-Wl,--export={s}' for s in exports),
+                        bore / 'intuition.cpp', '-o', wasm], check=True)
 
 
 if __name__ == '__main__':

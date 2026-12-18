@@ -91,6 +91,21 @@ def test_guaranteed_residue_ends_bag_without_reading_hidden_queue(agent_type):
         agent.decide(replace(obs, queue=tuple(game.queue[:6])))
 
 
+@pytest.mark.parametrize("level", [9, 12, 100])
+def test_flint_parallel_forecast_matches_serial(monkeypatch, level):
+    # No refill, a partial refill and a full six-row sample. These openings
+    # let the forecast overturn the best visible move.
+    env = CheeseEnv(level=level)
+    game = Game(env.game_config(), seed=0)
+    game.tick()
+    obs = _observe(game, env)
+    agent = FlintAgent(width=64)
+    monkeypatch.delenv("FLINT_THREADS", raising=False)
+    serial = agent.decide(obs)
+    monkeypatch.setenv("FLINT_THREADS", "4")
+    assert agent.decide(obs) == serial
+
+
 def test_no_extension_on_ambiguous_or_unaligned_bags():
     env = CheeseEnv(level=18)
     game = Game(env.game_config(), seed=7)

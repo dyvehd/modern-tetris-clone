@@ -3,11 +3,22 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <cmath>
 #include <limits>
 #include <type_traits>
 #include <vector>
 #include <optional>
+#if defined(__cpp_exceptions) && !defined(__wasm__)
+#include <atomic>
+#include <cstdlib>
+#include <future>
+#endif
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 
 namespace {
 constexpr int W = 10, H = 40, full = (1 << W) - 1, empty = -1;
@@ -18,6 +29,9 @@ enum class Strategy { Bore, Strata, Flint, Chisel, Basalt };
 struct Pose { int r, x, y; };
 struct Offset { int dx, dy; };
 struct Shape {
+#ifdef __wasm__
+    unsigned id;
+#endif
     int top = 4, bottom = -1, left = 4, right = -1;
     Row masks[W + 2][4]{};  // box x from -2 to 9
     Offset cells[4], kicks[3][6];
@@ -32,6 +46,28 @@ struct State {
     float cost, history;
     int branch; // Basalt's committed prefix
 };
+
+#ifdef __wasm__
+// A visible ply is split by parent, never by root. The worker boundary
+// carries values only: parent and shape indices replace Candidate pointers.
+constexpr int web_width = 384, pending_layer = -3;
+struct VisibleLayer {
+    State start;
+    float weights[11];
+    int8_t queue[8];
+    int count, unseen, holes, moves, draws, depth, best, size;
+    State parents[web_width];
+};
+struct ScoredLanding {
+    float value;
+    // x,y are biased by two, hold by one. Shape 31 marks a winning parent.
+    unsigned parent:9, shape:5, x:4, y:6, cursor:3, hold:3;
+    static constexpr unsigned win = 31;
+};
+static_assert(sizeof(ScoredLanding) == 8 && web_width <= 512);
+VisibleLayer layer;
+std::vector<ScoredLanding> parts[4]; // coordinator and up to three helpers
+#endif
 
 // Optional paired-board experiment. A positive depth records two states
 // without changing play. At depth zero the model adjusts beam priority.
@@ -58,6 +94,9 @@ struct Rules {
             p.spawn = *data++;
             p.rotations = *data++;
             for (Shape &s : p.shape) {
+#ifdef __wasm__
+                s.id = (&p - pieces) * 4 + (&s - p.shape);
+#endif
                 for (int i = 0; i < 4; ++i) {
                     int dx = *data++, dy = *data++;
                     s.cells[i] = {dx, dy};
@@ -203,6 +242,158 @@ void rests(const State &s, const Piece &p, int spawn, const Columns &cols, Visit
 constexpr int combo_floor = 3;
 #include "fast.h"
 
+// Nested gaps mean each connected pocket starts in a single run in
+// the uppermost row. Round up per pocket: pieces cannot span gaps.
+constexpr int pocket_pieces(const Row *rows, int size) {
+    int needed = 0;
+    for (int space = full ^ rows[0]; space; ) {
+        int run = space & ~(space + (space & -space));
+        int area = 0;
+        for (int i = 0; i < size; ++i)
+            area += __builtin_popcount(run & ~rows[i]);
+        needed += (area + 3) / 4;
+        space ^= run;
+    }
+    return needed;
+}
+
+// A ten-cell row has only 1024 possible patterns. Keep the integer
+// features together; the floating-point weights still belong to the search.
+struct RowFeatures {
+    Row narrow;
+    uint8_t cells, fragments, singles, jagged, pockets;
+};
+constexpr auto row_features = [] {
+    std::array<RowFeatures, full + 1> rows{};
+    for (int r = 0; r <= full; ++r) {
+        auto &f = rows[r];
+        f.narrow = ((r << 1) | 1) & ((r >> 1) | 512) & ~r;
+        int space = full ^ r;
+        f.cells = __builtin_popcount(space);
+        f.singles = __builtin_popcount(f.narrow);
+        f.jagged = __builtin_popcount((r ^ (r >> 1)) & 511);
+        int runs = __builtin_popcount(space & ~(space << 1));
+        f.fragments = 4 * std::max(runs, (f.cells + 3) / 4) - f.cells;
+        Row row = r;
+        f.pockets = pocket_pieces(&row, 1);
+    }
+    return rows;
+}();
+
+// Two pending rows have nested gaps: each column is empty, filled below,
+// or filled in both rows. Adding the rows' base-three codes indexes all
+// 3^10 possibilities without reserving a table for 2^20 arbitrary pairs.
+struct PocketPairs {
+    uint16_t code[full + 1]{};
+    uint8_t pieces[59049];
+
+    PocketPairs() {
+        for (int r = 1; r <= full; ++r) code[r] = 3 * code[r >> 1] + (r & 1);
+        for (int lower = 0; lower <= full; ++lower) {
+            for (int upper = lower; ; upper = (upper - 1) & lower) {
+                Row rows[] = {Row(upper), Row(lower)};
+                pieces[code[upper] + code[lower]] = pocket_pieces(rows, 2);
+                if (!upper) break;
+            }
+        }
+    }
+};
+const PocketPairs pairs;
+
+// Each row needs its empty cells filled by the first dig it blocks.
+// Debt is the largest shortfall after allowing three cells per prior dig.
+struct Deadlines {
+    uint8_t first[full + 1];
+#if defined(__AVX2__)
+    __m256i digs, allowance;
+#elif defined(__wasm_simd128__)
+    v128_t digs[2], allowance[2];
+#endif
+#if defined(__AVX2__) || defined(__wasm_simd128__)
+    static constexpr int bias = H * W;
+
+    void prepare_lanes() {
+        // A first conflict is the earliest of the individual columns'
+        // first conflicts. These ten indices plus zero (buried cells)
+        // cover every possible increase, even with repeated holes.
+        static_assert(W < 16);
+        alignas(32) uint16_t k[16]{};
+        for (int x = 0; x < W; ++x) {
+            int d = first[1 << x];
+            if (d < H) k[x] = d;
+        }
+#if defined(__AVX2__)
+        digs = _mm256_load_si256(reinterpret_cast<const __m256i *>(k));
+        allowance = _mm256_add_epi16(_mm256_set1_epi16(bias),
+                                     _mm256_mullo_epi16(digs, _mm256_set1_epi16(3)));
+#else
+        for (int i = 0; i < 2; ++i) {
+            digs[i] = wasm_v128_load(k + 8 * i);
+            allowance[i] = wasm_i16x8_mul(digs[i], wasm_i16x8_splat(3));
+        }
+#endif
+    }
+#endif
+};
+
+struct Filler {
+#if defined(__AVX2__)
+    __m256i required;
+
+    void add(const Deadlines &d, int when, int cells) {
+        // Accumulate cumulative demand directly. The sentinel H never
+        // contributes because every lane has an earlier dig index.
+        auto later = _mm256_cmpgt_epi16(_mm256_set1_epi16(when), d.digs);
+        required = _mm256_add_epi16(required, _mm256_andnot_si256(later, _mm256_set1_epi16(cells)));
+    }
+
+    int debt(const Deadlines &d, int cheese) const {
+        if (!cheese) return 0;
+        // At most H*W cells are due, so biased slack is unsigned.
+        auto slack = _mm256_sub_epi16(d.allowance, required);
+        auto half = _mm_min_epu16(_mm256_castsi256_si128(slack), _mm256_extracti128_si256(slack, 1));
+        return Deadlines::bias - _mm_extract_epi16(_mm_minpos_epu16(half), 0);
+    }
+#elif defined(__wasm_simd128__)
+    v128_t required[2];
+
+    void add(const Deadlines &d, int when, int cells) {
+        for (int i = 0; i < 2; ++i) {
+            auto due = wasm_i16x8_ge(d.digs[i], wasm_i16x8_splat(when));
+            required[i] = wasm_i16x8_add(required[i], wasm_v128_and(due, wasm_i16x8_splat(cells)));
+        }
+    }
+
+    int debt(const Deadlines &d, int cheese) const {
+        if (!cheese) return 0;
+        auto peak = wasm_i16x8_max(wasm_i16x8_sub(required[0], d.allowance[0]),
+                                   wasm_i16x8_sub(required[1], d.allowance[1]));
+        peak = wasm_i16x8_max(peak, wasm_i16x8_shuffle(peak, peak, 4,5,6,7,0,1,2,3));
+        peak = wasm_i16x8_max(peak, wasm_i16x8_shuffle(peak, peak, 2,3,0,1,6,7,4,5));
+        return std::max(wasm_i16x8_extract_lane(peak, 0), wasm_i16x8_extract_lane(peak, 1));
+    }
+#else
+    uint64_t deadlines;
+    uint16_t due[H + 1];
+
+    void add(const Deadlines &, int when, int cells) {
+        due[when] += cells;
+        deadlines |= uint64_t(1) << when;
+    }
+
+    int debt(const Deadlines &, int cheese) const {
+        int required = 0, peak = 0;
+        uint64_t pending = deadlines & ((uint64_t(1) << cheese) - 1);
+        for (; pending; pending &= pending - 1) {
+            int k = __builtin_ctzll(pending);
+            required += due[k];
+            peak = std::max(peak, required - 3 * k);
+        }
+        return peak;
+    }
+#endif
+};
+
 struct Search {
     Rules rules;
     const int8_t *queue;
@@ -210,9 +401,19 @@ struct Search {
     bool refill, hold_enabled;
     // For a player row, when is its first conflict with a known dig column?
     // Index by number of visible cheese rows left and the row's ten bits.
-    uint8_t deadline[H + 1][full + 1];
+    Deadlines deadline[H + 1];
     const float *weights;
-    std::vector<State> candidates, beam;
+    // Rank placements, not whole boards. The parent beam and rules stay
+    // alive until selection; only shortlisted placements need rebuilding.
+    struct Candidate {
+        float cost, history;
+        int root;
+        int8_t x, y, cursor, hold;
+        const State *parent;
+        const Shape *shape;
+    };
+    std::vector<Candidate> candidates;
+    std::vector<State> beam;
     int win = -1;
     float *root_costs;
     int clean_suffix = H;
@@ -225,9 +426,22 @@ struct Search {
     Strategy strategy = Strategy::Bore;
     bool fast = false;
     std::vector<int> slots{};
+    std::vector<State> next_beam{};
+
+    // A score is independent of the path, unlike the cost used for
+    // pruning. Keep a small direct-mapped table for each sampled world.
+    struct CachedScore {
+        uint64_t low, high;
+        uint32_t tag;
+        float value;
+    };
+    static constexpr int cache_bits = 11;
+    std::vector<CachedScore> scores{};
+    unsigned world_id = 0;
+    bool cacheable = false;
     static constexpr float reserve[] = {1.f, .4f, .4f, -.5f, 0.f, .25f, 0.f};
 
-    static bool order(const State &a, const State &b) {
+    static bool order(const Candidate &a, const Candidate &b) {
         if (a.cost != b.cost) return a.cost < b.cost;
         return a.root < b.root;
     }
@@ -235,6 +449,7 @@ struct Search {
     void prepare(const State &s) {
         candidates.reserve(4 * width);
         beam.reserve(width);
+        next_beam.reserve(width);
         // Once the only pending row is cheese and successive holes
         // differ, every remaining transition costs exactly one pocket.
         if (s.cheese) {
@@ -243,58 +458,74 @@ struct Search {
                    s.board[clean_suffix] != s.board[clean_suffix - 1])
                 --clean_suffix;
         }
+        // With different consecutive single holes the only reachable
+        // garbage cell is in the top row. The remaining count therefore
+        // identifies the entire suffix within this world.
+        cacheable = strategy == Strategy::Flint && width > 0 &&
+                    clean_suffix <= H - s.cheese && H - s.cheese >= 8;
         // Widening the horizon by one row prepends a new deadline.
-        std::fill_n(deadline[0], full + 1, H);
+        std::fill_n(deadline[0].first, full + 1, H);
         for (int n = 1; n <= s.cheese; ++n) {
             int hole = full ^ s.board[H - n];
+            if (__builtin_popcount(hole) != 1) cacheable = false;
             for (int m = 0; m <= full; ++m)
-                deadline[n][m] = (hole & m) ? 0 : std::min(H, 1 + deadline[n-1][m]);
+                deadline[n].first[m] = (hole & m) ? 0 : std::min(H, 1 + deadline[n-1].first[m]);
+        }
+#if defined(__AVX2__) || defined(__wasm_simd128__)
+        for (int n = 0; n <= s.cheese; ++n) deadline[n].prepare_lanes();
+#endif
+        if (cacheable) {
+            if (scores.empty()) scores.resize(1 << cache_bits);
+            ++world_id;
         }
     }
 
     static int pocket_cost(const Row *pending, int first, int size, int slack) {
-        int needed = 0;
-        int space = full ^ pending[first];
-        while (space) {
-            int low = space & -space;
-            int run = space & ~(space + low);
-            int area = 0;
-            for (int i = first; i < size; ++i)
-                area += __builtin_popcount(run & ~pending[i]);
-            needed += (area + 3) / 4;
-            space ^= run;
+        if (first + 1 == size)
+            return std::max(1, row_features[pending[first]].pockets - slack);
+        if (first + 2 == size) {
+            int index = pairs.code[pending[first]] + pairs.code[pending[first + 1]];
+            return std::max(1, pairs.pieces[index] - slack);
         }
-        return std::max(1, needed - slack);
+        return std::max(1, pocket_pieces(pending + first, size - first) - slack);
     }
 
     // Keep a stack of rows with nested gaps. When a new gap is covered,
-    // all blockers down to it must be cleared first. Inside that band each
-    // connected pocket starts in the widest (uppermost) row. Even in the
-    // relaxed packing problem a piece cannot fill two separate pockets.
-    float packing(const State &s) const {
+    // all blockers down to it must be cleared first. The empty sentinel
+    // can never conflict, even when the whole stack is popped.
+    [[gnu::always_inline]] float packing(const State &s) const {
         const int tail = std::max(clean_suffix, H - s.cheese);
-        Row pending[H];
-        int size = 0, cost = 0, slack = 0;
+        Row pending[H + 1];
+        pending[0] = 0;
+        int size = 1, cost = 0, slack = 0;
         for (int y = s.top; y < H; ++y) {
             int gaps = full ^ s.board[y];
             int first = size;
-            while (first && (pending[first - 1] & gaps)) --first;
+            while (pending[first - 1] & gaps) --first;
             if (first < size) {
                 cost += pocket_cost(pending, first, size, slack);
                 ++slack;
                 size = first;
             }
+            if (y >= tail) {
+                if (size == 1) return cost + H - y - 1;
+                // Until the next conflict with the lowest blocker, only
+                // the preceding garbage row pops (one pocket, one slack).
+                int skip = std::min(H - y - 1, int(deadline[H - y - 1].first[pending[size - 1]]));
+                cost += skip;
+                slack += skip;
+                y += skip;
+            }
             pending[size++] = s.board[y];
-            if (y >= tail && size == 1) return cost + H - y - 1;
         }
         if (refill_holes && s.cheese <= 2) {
             // Average one hypothetical row without building nine boards.
             // Each possible hole forces a suffix of blockers to clear.
             // Group holes that pop the same suffix, from bottom to top.
             int total = 0, holes = refill_holes;
-            for (int i = size - 1; i >= 0 && holes; --i) {
+            for (int i = size - 1; i > 0 && holes; --i) {
                 holes &= pending[i];
-                int group = i ? holes & ~pending[i - 1] : holes;
+                int group = holes & ~pending[i - 1];
                 if (group)
                     total += __builtin_popcount(group) * pocket_cost(pending, i, size, slack);
             }
@@ -306,62 +537,63 @@ struct Search {
         return cost;
     }
 
-    float evaluate(const State &s) const {
-        // The fitted continuation value targets sustained digging. In
-        // the last few rows the leftover board no longer matters.
-        return strategy != Strategy::Bore && s.cheese + unseen > 7 ? score<true>(s) : score<false>(s);
-    }
+    // Bottom-up features below a landing survive even when player rows
+    // clear above them. A dig changes the hole deadlines, so start over.
+    struct LowerRows {
+        Filler filler;
+        int gaps, buried, jagged, wells, last, shaft, fragments;
+        int cross, vacancies, singles, doubles, urgent, second;
 
-    template<bool blend>
-    float score(const State &s) const {
-        // Clearing one garbage hole leaves up to three cells to pay for
-        // player rows. A row covering hole k must be dealt with before that
-        // dig. Estimate how many filler cells cannot be paid for in time.
-        int due[H + 1]{};
-        int gaps = 0, buried = 0, jagged = 0, wells = 0, shaft = 0;
-        int hole = s.cheese ? full ^ s.board[H - s.cheese] : 0;
-        int last = hole;
-        int seen = 0, cross = 0, vacancies = 0, singles = 0, doubles = 0;
-        int urgent = 0, second = 0;
-        int fragments = 0;
-        int base = H - s.cheese;
-        for (int y = base - 1; y >= s.top; --y) {
-            int row = s.board[y];
-            int when = deadline[s.cheese][row];
+        template<bool blend>
+        void add(int row, const Deadlines &d, int hole) {
+            int conflict = d.first[row];
+            const auto &f = row_features[row];
             int under = row & gaps;
-            if (under) {
-                buried += __builtin_popcount(under);
-                when = 0;
-            }
-            // Staggered wells and separated gaps cannot share an arbitrary
-            // tetromino. Count isolated runs, not just empty area.
-            int space = row ^ full;
-            int runs = __builtin_popcount(space & ~(space << 1));
-            int cells = __builtin_popcount(space);
-            int pieces = std::max(runs, (cells + 3) / 4);
-            due[when] += cells;
-            if (when < H) fragments += std::max(0, 4 * pieces - cells);
+            buried += __builtin_popcount(under);
+            int when = under ? 0 : conflict;
+            filler.add(d, when, f.cells);
+            fragments += when < H ? f.fragments : 0;
             gaps |= full ^ row;
-            int narrow = ((row << 1) | 1) & ((row >> 1) | 512) & ~row;
+            int narrow = f.narrow;
             wells += __builtin_popcount(narrow & last & shaft);
             if constexpr (blend) {
-                if (y != base - 1) seen |= row;
                 cross += bool(under);
-                vacancies += cells;
-                singles += __builtin_popcount(narrow);
+                vacancies += f.cells;
+                singles += f.singles;
                 doubles += __builtin_popcount(narrow & last);
-                if (row & hole) urgent += cells;
-                else if (deadline[s.cheese][row] == 1) ++second;
+                bool blocker = row & hole;
+                urgent += blocker ? f.cells : 0;
+                second += !blocker && conflict == 1;
             }
             shaft = last;
             last = narrow;
-            jagged += __builtin_popcount((row ^ (row >> 1)) & 511);
+            jagged += f.jagged;
         }
-        int required = 0, debt = 0;
-        for (int k = 0; k < s.cheese; ++k) {
-            required += due[k];
-            debt = std::max(debt, required - 3 * k);
+    };
+
+    float evaluate(const State &s, const LowerRows *below = nullptr, int start = H) const {
+        static constexpr LowerRows none{};
+        const int base = H - s.cheese;
+        const bool reuse = below && start < base;
+        const auto &seed = reuse ? below[start] : none;
+        // The fitted continuation value targets sustained digging. In
+        // the last few rows the leftover board no longer matters.
+        return strategy != Strategy::Bore && s.cheese + unseen > 7
+            ? score<true>(s, seed, reuse ? start : base)
+            : score<false>(s, seed, reuse ? start : base);
+    }
+
+    template<bool blend>
+    float score(const State &s, const LowerRows &seed, int start) const {
+        int base = H - s.cheese;
+        int hole = s.cheese ? full ^ s.board[base] : 0;
+        LowerRows lower = seed;
+        if (start == base) lower.last = hole;
+        for (int y = start - 1; y >= s.top; --y) {
+            int row = s.board[y];
+            lower.add<blend>(row, deadline[s.cheese], hole);
         }
+        int debt = lower.filler.debt(deadline[s.cheese], s.cheese);
         // As the goal approaches, harmless leftover material is cheap.
         float runway = std::min(1.f, (s.cheese + unseen) / 7.f);
         int height = base - s.top;
@@ -369,9 +601,9 @@ struct Search {
         // out. I can service deep shafts; O cannot dig a single-cell hole.
         float option = s.hold == empty ? 0.f : reserve[s.hold];
         float packed = packing(s);
-        float cost = weights[9] * packed + weights[0] * s.cheese + weights[1] * debt + weights[2] * buried
-             + weights[3] * height * runway + weights[4] * jagged * runway
-             + weights[5] * wells + weights[6] * fragments - weights[10] * option
+        float cost = weights[9] * packed + weights[0] * s.cheese + weights[1] * debt + weights[2] * lower.buried
+             + weights[3] * height * runway + weights[4] * lower.jagged * runway
+             + weights[5] * lower.wells + weights[6] * lower.fragments - weights[10] * option
              + weights[7] * std::max(0, height + s.cheese + s.raised - 16);
         if constexpr (!blend) return cost;
 
@@ -380,24 +612,25 @@ struct Search {
         // An I in reserve offsets the cost of a two-cell shaft.
         int next = s.cheese > 1 ? full ^ s.board[base + 1] : 0;
         int low = height ? s.board[base - 1] : 0;
-        bool deep = seen & hole;
-        seen |= low;
-        int roof = 0, covered = 0;
-        for (int y = s.top; y < base; ++y) {
-            roof |= s.board[y];
-            covered += __builtin_popcount(roof & ~s.board[y]);
+        int seen = 0, covered = 0;
+        for (int y = s.top; y < base - 1; ++y) {
+            seen |= s.board[y];
+            covered += __builtin_popcount(seen & ~s.board[y]);
         }
+        bool deep = seen & hole;
+        covered += __builtin_popcount(seen & ~low);
+        seen |= low;
         constexpr float held[] = {-.104f, -.246f, -.317f, .36f, .285f, -.216f, .237f};
         int adjacent = (hole << 1) | (hole >> 1);
         float future = 1.667f * s.cheese + .325f * packed
-             + .054f * vacancies - .573f * height + .192f * jagged
-             + .473f * cross + .14f * covered + .16f * __builtin_popcount(seen)
-             + .34f * singles + .168f * doubles + .039f * urgent + .22f * second
+             + .054f * lower.vacancies - .573f * height + .192f * lower.jagged
+             + .473f * lower.cross + .14f * covered + .16f * __builtin_popcount(seen)
+             + .34f * lower.singles + .168f * lower.doubles + .039f * lower.urgent + .22f * lower.second
              + 1.196f * bool(low & hole) + .225f * deep
              - .101f * __builtin_popcount(low) - .08f * __builtin_popcount(low & adjacent)
              + .199f * bool(next & adjacent)
              + .201f * (s.cheese > 2 && (full ^ s.board[base + 2]) == hole)
-             + (s.hold == empty ? 0.f : held[s.hold]) - .538f * (s.hold == 0 && doubles)
+             + (s.hold == empty ? 0.f : held[s.hold]) - .538f * (s.hold == 0 && lower.doubles)
              - .108f * (!(seen & hole) && s.hold != 3)
              + std::max(0, H - s.top + s.raised - 16);
         return .5f * (cost + future);
@@ -440,7 +673,7 @@ struct Search {
         return f;
     }
 
-    bool lock(const State &parent, const Shape &shape, int x, int y, State &s) const {
+    [[gnu::always_inline]] bool lock(const State &parent, const Shape &shape, int x, int y, State &s) const {
         if (y + shape.bottom < 20 + parent.raised) return false;
         s = parent;
         int top = std::min(parent.top, y + shape.top);
@@ -467,13 +700,32 @@ struct Search {
         return s.top >= s.raised;
     }
 
+    float placement_value(const State &s, const LowerRows *below, int start) {
+        const int base = H - s.cheese;
+        if (!cacheable || base - s.top > 8) return evaluate(s, below, start);
+        // Eight player rows fit in two words. The hash only selects a
+        // slot; check both words and all score inputs before reusing it.
+        uint64_t low, high;
+        std::memcpy(&low, s.board.data() + base - 4, sizeof low);
+        std::memcpy(&high, s.board.data() + base - 8, sizeof high);
+        // Raised only enters the score through the height penalty.
+        // Pack world / cheese / top / penalty / hold into 10/6/6/7/3 bits.
+        unsigned risk = std::max(0, H - s.top + s.raised - 16);
+        uint32_t tag = (world_id << 22) | (s.cheese << 16) | (s.top << 10)
+                     | (risk << 3) | (s.hold + 1);
+        size_t index = ((low ^ (high * 31) ^ tag) * 0x9e3779b97f4a7c15ULL) >> (64 - cache_bits);
+        auto &entry = scores[index];
+        if (entry.tag == tag && entry.low == low && entry.high == high) return entry.value;
+        float value = evaluate(s, below, start);
+        entry = {low, high, tag, value};
+        return value;
+    }
+
     void place(const State &parent, const Shape &shape, int x, int y,
-               int cursor, int hold, int root) {
+               int cursor, int hold, int root, const LowerRows *below = nullptr) {
         State s;
         if (!lock(parent, shape, x, y, s)) return;
         s.hold = hold;
-        s.cursor = cursor;
-        s.root = root;
         if (!s.cheese && !unseen) {
             if (parent.cursor == 0) root_costs[root] = 0;
             if (win < 0) win = root;
@@ -483,7 +735,15 @@ struct Search {
             const Piece &next = rules.pieces[queue[cursor]];
             if (!fits(s, next.shape[0], next.spawn, rules.spawn_y + s.raised)) return;
         }
-        float value = evaluate(s);
+        const int unchanged = y + shape.bottom + 1;
+        float value = placement_value(s, s.cheese == parent.cheese ? below : nullptr, unchanged);
+#ifdef __wasm__
+        if (output) {
+            output->push_back({value, unsigned(&parent - layer.parents), shape.id,
+                               unsigned(x + 2), unsigned(y + 2), unsigned(cursor), unsigned(hold + 1)});
+            return;
+        }
+#endif
         if (parent.cursor == 0) root_costs[root] = value;
         s.cost = value + weights[8] * parent.history;
         s.history = value + 0.5f * parent.history;
@@ -497,7 +757,12 @@ struct Search {
             s.cost += std::clamp(correction, -2.f, 2.f);
         }
         if (s.cost > cutoff) return;
-        candidates.push_back(s);
+        offer({s.cost, s.history, root, int8_t(x), int8_t(y), int8_t(cursor),
+               int8_t(hold), &parent, &shape});
+    }
+
+    void offer(const Candidate &candidate) {
+        candidates.push_back(candidate);
         // Bound memory and avoid copying/sorting the whole next ply.
         // No discarded position can re-enter the top 2*width.
         if (candidates.size() == size_t(4 * width)) {
@@ -508,7 +773,25 @@ struct Search {
         }
     }
 
-    void expand(const State &s, bool swap, const Columns &cols) {
+    void expand(const State &s) {
+        Columns cols(s);
+        // below[y] summarizes player rows [y, base). Both pieces and
+        // all their reachable landings share this one parent scan.
+        LowerRows below[H + 1];
+        const int base = H - s.cheese;
+        const int hole = s.cheese ? full ^ s.board[base] : 0;
+        below[base] = LowerRows{};
+        below[base].last = hole;
+        for (int y = base - 1; y >= s.top; --y) {
+            int row = s.board[y];
+            below[y] = below[y + 1];
+            below[y].add<true>(row, deadline[s.cheese], hole);
+        }
+        expand(s, false, cols, below);
+        expand(s, true, cols, below);
+    }
+
+    void expand(const State &s, bool swap, const Columns &cols, const LowerRows *below) {
         int idx = s.cursor;
         if (swap && !hold_enabled) return;
         int held = s.hold;
@@ -523,7 +806,7 @@ struct Search {
         }
         rests(s, rules.pieces[active], rules.spawn_y + s.raised, cols,
               [&](const Shape &shape, int x, int y) {
-                  place(s, shape, x, y, idx, held, s.root);
+                  place(s, shape, x, y, idx, held, s.root, below);
               });
     }
 
@@ -752,33 +1035,39 @@ struct Search {
         if (limit < candidates.size())
             std::nth_element(candidates.begin(), candidates.begin() + limit, candidates.end(), order);
         std::sort(candidates.begin(), candidates.begin() + limit, order);
-        beam.clear();
+        next_beam.clear();
         slots.assign(4 * width, -1);
-        for (size_t i = 0; i < limit && int(beam.size()) < width; ++i) {
-            const State &s = candidates[i];
+        for (size_t i = 0; i < limit && int(next_beam.size()) < width; ++i) {
+            const Candidate &c = candidates[i];
+            State s;
+            lock(*c.parent, *c.shape, c.x, c.y, s);
+            s.hold = c.hold;
+            s.cursor = c.cursor;
             uint32_t h = (s.hold + 1) * 31 + s.cursor;
             for (int j = s.top; j < H - s.cheese; ++j) h = h * 16777619u ^ s.board[j];
             size_t pos = h % slots.size();
             while (slots[pos] >= 0) {
-                const auto &b = beam[slots[pos]];
+                const auto &b = next_beam[slots[pos]];
                 if (s.hold == b.hold && s.cursor == b.cursor && s.cheese == b.cheese &&
                     s.raised == b.raised && s.board == b.board) break;
                 pos = (pos + 1) % slots.size();
             }
             if (slots[pos] < 0) {
-                slots[pos] = int(beam.size());
-                beam.push_back(s);
+                slots[pos] = int(next_beam.size());
+                s.cost = c.cost;
+                s.history = c.history;
+                s.root = c.root;
+                next_beam.push_back(s);
             }
         }
         candidates.clear();
+        beam.swap(next_beam);
         cutoff = std::numeric_limits<float>::infinity();
     }
 
     void forecast_ply() {
         for (const auto &s : beam) {
-            Columns cols(s);
-            expand(s, false, cols);
-            expand(s, true, cols);
+            expand(s);
             if (win >= 0) break;
         }
         select_beam();
@@ -790,25 +1079,134 @@ struct Search {
     struct Plan {
         int root, size = 0;
         const State *tips[tip_limit];
-        float costs[forecast_depth];
     };
+    using LineCosts = std::array<float, forecast_depth>;
+    struct Trial {
+        State world;
+        int8_t future[forecast_depth + 1];
+        int holes;
+        std::array<LineCosts, root_limit> costs;
+    };
+
+    struct Horizon {
+        const int8_t *visible;
+        int visible_count, extra, depth, n;
+        const Plan *plans;
+
+        void seed(std::vector<State> &out, const State &world, const State &tip) const {
+            if (tip.top < extra) return;
+            State s = tip;
+            if (extra) {
+                s.top -= extra;
+                s.raised -= extra;
+                s.cheese += extra;
+                std::copy(tip.board.begin() + tip.top, tip.board.end(), s.board.begin() + s.top);
+                std::copy_n(world.board.end() - extra, extra, s.board.end() - extra);
+            }
+            if (s.cursor < visible_count) s.hold = visible[s.cursor];
+            s.cursor = 1;
+            s.history = 0;
+            out.push_back(s);
+        }
+
+        void operator()(Search &search, Trial &trial) const {
+            search.queue = trial.future;
+            search.refill_holes = trial.holes;
+            if (extra) search.prepare(trial.world);
+            for (int k = 0; k < n; ++k) {
+                search.beam.clear();
+                for (int i = 0; i < plans[k].size; ++i)
+                    seed(search.beam, trial.world, *plans[k].tips[i]);
+                search.rollout(trial.costs[k], depth);
+            }
+        }
+
+        void vote(const Trial &trial, std::vector<float> &votes) const {
+            // Compare at equal depths. Cap the loss from one bad
+            // sample and give later, better-informed plies more say.
+            const auto &costs = trial.costs;
+            for (int d = 0; d < depth; ++d) {
+                float best = costs[0][d];
+                for (int k = 1; k < n; ++k) best = std::min(best, costs[k][d]);
+                for (int k = 0; k < n; ++k)
+                    votes[plans[k].root] += (1.f + .24f * d)
+                        * std::max(0.f, 4.f + best - costs[k][d]);
+            }
+        }
+    };
+
+#ifdef __wasm__
+    // Workers have independent memories. Send only value data, never
+    // pointers into the visible search or the coordinator's allocator.
+    struct Batch {
+        State start;
+        int8_t visible[8];
+        float weights[11];
+        int count, extra, depth, unseen, n, trials, moves, fallback;
+        int sizes[root_limit];
+        State tips[root_limit][48];
+        Trial samples[15]; // 12 rounded up to a multiple of 1..7 draws
+
+        Horizon horizon(Plan *plans) const {
+            for (int k = 0; k < n; ++k) {
+                plans[k].root = tips[k][0].root;
+                plans[k].size = sizes[k];
+                for (int i = 0; i < sizes[k]; ++i) plans[k].tips[i] = &tips[k][i];
+            }
+            return {visible, count, extra, depth, n, plans};
+        }
+    };
+    static Batch batch;
+    static bool split;
+    std::vector<ScoredLanding> *output = nullptr;
+#endif
 
     // Complete a separate rollout for one first move. The history term
     // helps prune paths, but shouldn't dominate comparisons across moves.
-    void rollout(Plan &plan, int depth) {
+    void rollout(LineCosts &costs, int depth) {
         win = -1;
         for (int d = 0; d < depth; ++d) {
             forecast_ply();
             if (win >= 0 || beam.empty()) {
                 // An earlier finish saves one lock per subsequent ply.
                 for (int e = d; e < depth; ++e)
-                    plan.costs[e] = win >= 0 ? float(d - e) : 1000.f;
+                    costs[e] = win >= 0 ? float(d - e) : 1000.f;
                 return;
             }
             const State &s = beam.front();
-            plan.costs[d] = .78f * evaluate(s) + .22f * s.cost;
+            costs[d] = .78f * evaluate(s) + .22f * s.cost;
         }
     }
+
+#if defined(__cpp_exceptions) && !defined(__wasm__)
+    // Each worker owns its beams, deadlines and score cache. Only the
+    // visible tips and rules are shared; trials write disjoint results.
+    template<class Play>
+    void parallel_trials(int threads, std::vector<Trial> &batch, const State &start,
+                         int extra, Play play) {
+        std::atomic<size_t> next{0};
+        auto take = [&](Search &search) {
+            for (;;) {
+                size_t t = next.fetch_add(1, std::memory_order_relaxed);
+                if (t >= batch.size()) return;
+                play(search, batch[t]);
+            }
+        };
+        std::vector<std::future<void>> workers;
+        workers.reserve(threads - 1);
+        for (int i = 1; i < threads; ++i) {
+            workers.push_back(std::async([&] {
+                Search local{rules, nullptr, count, unseen, stack, width,
+                             refill, hold_enabled, {}, weights, {}, {}, -1, nullptr};
+                local.strategy = Strategy::Flint;
+                if (!extra) local.prepare(start);
+                take(local);
+            }));
+        }
+        take(*this);
+        for (auto &worker : workers) worker.get();
+    }
+#endif
 
     // Strata lets all moves compete in a single beam. Flint reserves a
     // beam for each shortlisted move under the same draws and refills.
@@ -869,10 +1267,8 @@ struct Search {
             return __builtin_ctz(mask);
         };
         int first = draws;
-        int8_t future[forecast_depth + 1];
         const auto *visible = queue;
         const int visible_count = count;
-        queue = future;
         count = depth + 1;
         width = separate ? 24 : 40;
         std::optional<fastdig::Beam> solver;
@@ -883,21 +1279,9 @@ struct Search {
         }
         int second[7]{};
         float conditional[7][openings * replies]{};
-        for (int t = 0; t < trials; ++t) {
-            if (racing) {
-                // Spend the widest beams only on close calls. All surviving
-                // openings have seen exactly the same worlds and budgets.
-                width = t < 4 ? 16 : t < 8 ? 28 : 48;
-                if (t == 4 || t == 8) {
-                    std::sort(plans, plans + n, [&](const Plan &a, const Plan &b) {
-                        if (votes[a.root] != votes[b.root]) return votes[a.root] > votes[b.root];
-                        return a.root < b.root;
-                    });
-                    n = std::min(n, t == 4 ? 3 : 2);
-                    float gap = votes[plans[0].root] - votes[plans[1].root];
-                    if (gap > (t == 4 ? 96.f : 125.f)) return plans[0].root;
-                }
-            }
+        auto sample = [&](Trial &trial) {
+            auto &future = trial.future;
+            auto &world = trial.world;
             // Stratify the first deal exactly; sample the rest without
             // replacement. Index zero is reserved for the visible prefix.
             if (!first) first = draws;
@@ -921,7 +1305,7 @@ struct Search {
             // Bottom-align the same hypothetical holes under every tip.
             // Subtract their height from displacement, preserving spawn
             // and refill timing, including combos that defer the refill.
-            State world{};
+            trial.holes = initial_holes;
             world.cheese = start.cheese + extra;
             if (extra) {
                 std::copy_n(start.board.end() - start.cheese, start.cheese,
@@ -929,25 +1313,80 @@ struct Search {
                 int mask = initial_holes;
                 for (int i = H - extra; i < H; ++i)
                     world.board[i] = mask = full ^ (1 << pick(mask));
-                refill_holes = unseen ? mask : 0;
-                if (fast) solver->prepare(world);
-                else prepare(world);
+                trial.holes = unseen ? mask : 0;
             }
-            auto seed = [&](const State &tip) {
-                if (tip.top < extra) return;
-                State s = tip;
-                if (extra) {
-                    s.top -= extra;
-                    s.raised -= extra;
-                    s.cheese += extra;
-                    std::copy(tip.board.begin() + tip.top, tip.board.end(), s.board.begin() + s.top);
-                    std::copy_n(world.board.end() - extra, extra, s.board.end() - extra);
+        };
+        Horizon play{visible, visible_count, extra, depth, n, plans};
+        auto winner = [&] {
+            for (int i = 0; i < n_moves; ++i)
+                if (votes[i] > votes[fallback]) fallback = i;
+            return fallback;
+        };
+#ifdef __wasm__
+        if (split && strategy == Strategy::Flint) {
+            batch.start = start;
+            batch.count = visible_count;
+            std::copy_n(visible, visible_count, batch.visible);
+            std::copy_n(weights, 11, batch.weights);
+            batch.extra = extra;
+            batch.depth = depth;
+            batch.unseen = unseen;
+            batch.n = n;
+            batch.trials = trials;
+            batch.moves = n_moves;
+            batch.fallback = fallback;
+            for (int k = 0; k < n; ++k) {
+                batch.sizes[k] = plans[k].size;
+                for (int i = 0; i < plans[k].size; ++i) batch.tips[k][i] = *plans[k].tips[i];
+            }
+            for (int t = 0; t < trials; ++t) sample(batch.samples[t]);
+            return -trials;
+        }
+#endif
+#if defined(__cpp_exceptions) && !defined(__wasm__)
+        if (strategy == Strategy::Flint) {
+            const char *setting = std::getenv("FLINT_THREADS");
+            long threads = setting ? std::strtol(setting, nullptr, 10) : 1;
+            if (threads > 1) {
+                // Preserve both the RNG stream and floating-point addition
+                // order, regardless of which trial finishes first.
+                std::vector<Trial> batch(trials);
+                for (auto &trial : batch) sample(trial);
+                parallel_trials(std::min<long>(threads, trials), batch, start, extra, play);
+                for (const auto &trial : batch) play.vote(trial, votes);
+                return winner();
+            }
+        }
+#endif
+        Trial trial{};
+        for (int t = 0; t < trials; ++t) {
+            if (racing) {
+                // Spend the widest beams only on close calls. All surviving
+                // openings have seen exactly the same worlds and budgets.
+                width = t < 4 ? 16 : t < 8 ? 28 : 48;
+                if (t == 4 || t == 8) {
+                    std::sort(plans, plans + n, [&](const Plan &a, const Plan &b) {
+                        if (votes[a.root] != votes[b.root]) return votes[a.root] > votes[b.root];
+                        return a.root < b.root;
+                    });
+                    n = std::min(n, t == 4 ? 3 : 2);
+                    float gap = votes[plans[0].root] - votes[plans[1].root];
+                    if (gap > (t == 4 ? 96.f : 125.f)) return plans[0].root;
                 }
-                if (s.cursor < visible_count) s.hold = visible[s.cursor];
-                s.cursor = 1;
-                s.history = 0;
-                beam.push_back(s);
-            };
+            }
+            sample(trial);
+            if (separate && !fast) {
+                play(*this, trial);
+                play.vote(trial, votes);
+                continue;
+            }
+            const auto &future = trial.future;
+            queue = future;
+            refill_holes = trial.holes;
+            if (extra) {
+                if (fast) solver->prepare(trial.world);
+                else prepare(trial.world);
+            }
             if (fast) {
                 solver->front.clear();
                 for (int k = 0; k < n; ++k) {
@@ -1000,27 +1439,10 @@ struct Search {
                 }
                 continue;
             }
-            if (separate) {
-                for (int k = 0; k < n; ++k) {
-                    beam.clear();
-                    for (int i = 0; i < plans[k].size; ++i) seed(*plans[k].tips[i]);
-                    rollout(plans[k], depth);
-                }
-                // Compare at equal depths. Cap the loss from one bad
-                // sample and give later, better-informed plies more say.
-                for (int d = 0; d < depth; ++d) {
-                    float best = plans[0].costs[d];
-                    for (int k = 1; k < n; ++k) best = std::min(best, plans[k].costs[d]);
-                    for (int k = 0; k < n; ++k)
-                        votes[plans[k].root] += (1.f + .24f * d)
-                            * std::max(0.f, 4.f + best - plans[k].costs[d]);
-                }
-                continue;
-            }
             beam.clear();
             for (const auto &tip : tips) {
                 if (beam.size() >= 96) break;
-                seed(tip);
+                play.seed(beam, trial.world, tip);
             }
             win = -1;
             for (int d = 1; d <= depth; ++d) {
@@ -1048,9 +1470,7 @@ struct Search {
                 votes[plans[k].root] += .6f * *std::max_element(first, first + replies);
             }
         }
-        for (int i = 0; i < n_moves; ++i)
-            if (votes[i] > votes[fallback]) fallback = i;
-        return fallback;
+        return winner();
     }
 
     // A global beam often reaches the same position via two openings
@@ -1088,13 +1508,28 @@ struct Search {
             place(start, rules.pieces[p].shape[r], x, y, 1 + (swap && start.hold == empty),
                   swap ? queue[0] : start.hold, m);
         }
+#ifdef __wasm__
+        if (split && strategy == Strategy::Flint && width == web_width) {
+            layer.start = start;
+            std::copy_n(weights, 11, layer.weights);
+            std::copy_n(queue, count, layer.queue);
+            layer.count = count;
+            layer.unseen = unseen;
+            layer.holes = refill_holes;
+            layer.moves = n_moves;
+            layer.draws = draws;
+        }
+#endif
+        return deepen(start, n_moves, draws, 1, -1);
+    }
+
+    int deepen(const State &start, int n_moves, int draws, int depth, int best) {
         const int horizon = std::max(1, count - (start.hold == empty && hold_enabled));
-        auto better = [](const State &a, const State &b) { return a.cost < b.cost; };
-        int best = -1;
+        auto better = [](const Candidate &a, const Candidate &b) { return a.cost < b.cost; };
         std::vector<State> openings;
         const bool recheck = strategy == Strategy::Chisel && unseen && start.cheese + unseen > 15
                           && horizon > 2 && hold_enabled;
-        for (int depth = 1; ; ++depth) {
+        for (; ; ++depth) {
             if (win >= 0) return win; // first winning ply minimizes pieces
             if (candidates.empty()) return best;
             best = std::min_element(candidates.begin(), candidates.end(), better)->root;
@@ -1121,17 +1556,117 @@ struct Search {
             if (depth == horizon)
                 return strategy == Strategy::Bore ? expected(draws, n_moves, best)
                                                   : forecast(start, draws, n_moves, best);
+#ifdef __wasm__
+            // Small plies (in particular the opening) cost less locally
+            // than a round trip to the worker pool.
+            if (split && strategy == Strategy::Flint && width == web_width && beam.size() >= web_width / 2) {
+                layer.depth = depth;
+                layer.best = best;
+                layer.size = beam.size();
+                std::copy(beam.begin(), beam.end(), layer.parents);
+                return pending_layer;
+            }
+#endif
             adjust = pruning && !pruning->depth && depth + 1 < horizon;
             for (const auto &s : beam) {
-                Columns cols(s);
-                expand(s, false, cols);
-                expand(s, true, cols);
+                expand(s);
                 if (win >= 0) return win;
             }
         }
     }
 };
 } // namespace
+
+#ifdef __wasm__
+Search::Batch Search::batch{};
+bool Search::split = false;
+
+extern "C" int layer_data() { return reinterpret_cast<int>(&layer); }
+extern "C" int layer_size() { return layer.size; }
+extern "C" int layer_end(int end) { return reinterpret_cast<int>(layer.parents + end); }
+
+// A negative size borrows a completed partition; otherwise reserve its
+// destination before JS obtains a view of the (possibly grown) memory.
+extern "C" int layer_part(int lane, int bytes) {
+    auto &part = parts[lane];
+    if (bytes >= 0) part.resize(bytes / sizeof(ScoredLanding));
+    return reinterpret_cast<int>(part.data());
+}
+
+static Search layer_search(const int8_t *rules) {
+    Search s{Rules(rules), layer.queue, layer.count, layer.unseen, 9, web_width,
+             false, true, {}, layer.weights, {}, {}, -1, nullptr};
+    s.strategy = Strategy::Flint;
+    s.refill_holes = layer.holes;
+    s.prepare(layer.start);
+    return s;
+}
+
+extern "C" int layer_expand(const int8_t *rules, int lane, int first, int end) {
+    Search s = layer_search(rules);
+    auto &out = parts[lane];
+    out.clear();
+    s.output = &out;
+    for (int p = first; p < end; ++p) {
+        s.expand(layer.parents[p]);
+        if (s.win >= 0) {
+            out.push_back({0.f, unsigned(p), ScoredLanding::win, 0, 0, 0, 0});
+            break;
+        }
+    }
+    return out.size() * sizeof(ScoredLanding);
+}
+
+extern "C" int layer_merge(const int8_t *rules, int lanes) {
+    Search s = layer_search(rules);
+    // Replay in serial visitation order, including the original cutoffs.
+    // Local shortlists would change ties, transpositions and the first win.
+    for (int lane = 0; lane < lanes; ++lane) {
+        for (const auto &m : parts[lane]) {
+            const State &p = layer.parents[m.parent];
+            if (m.shape == ScoredLanding::win) return p.root;
+            float cost = m.value + s.weights[8] * p.history;
+            if (cost > s.cutoff) continue;
+            const Shape &shape = s.rules.pieces[m.shape / 4].shape[m.shape % 4];
+            s.offer({cost, m.value + .5f * p.history, p.root, int8_t(m.x - 2), int8_t(m.y - 2),
+                     int8_t(m.cursor), int8_t(m.hold - 1), &p, &shape});
+        }
+    }
+    return s.deepen(layer.start, layer.moves, layer.draws, layer.depth + 1, layer.best);
+}
+
+extern "C" int flint_batch(int split) {
+    Search::split = split;
+    return reinterpret_cast<int>(&Search::batch);
+}
+
+extern "C" int flint_offset(int trial) {
+    return reinterpret_cast<int>(Search::batch.samples + trial);
+}
+
+extern "C" void flint_run(const int8_t *rules, int first, int end) {
+    auto &b = Search::batch;
+    Search search{Rules(rules), nullptr, b.depth + 1, b.unseen, 9, 24,
+                  false, true, {}, b.weights, {}, {}, -1, nullptr};
+    search.strategy = Strategy::Flint;
+    if (!b.extra) search.prepare(b.start);
+    Search::Plan plans[Search::root_limit];
+    auto play = b.horizon(plans);
+    for (int i = first; i < end; ++i) play(search, b.samples[i]);
+}
+
+extern "C" int flint_finish() {
+    auto &b = Search::batch;
+    Search::Plan plans[Search::root_limit];
+    auto play = b.horizon(plans);
+    std::vector<float> votes(b.moves);
+    for (int i = 0; i < b.trials; ++i) play.vote(b.samples[i], votes);
+    int best = b.fallback;
+    for (int i = 0; i < b.moves; ++i)
+        if (votes[i] > votes[best]) best = i;
+    return best;
+}
+#endif
 
 extern "C" int bore_search_basalt(const int8_t *rules, const Row *rows, const int8_t *queue,
                                 int count, int hold, int hold_enabled, int cheese, int remaining,

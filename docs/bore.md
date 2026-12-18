@@ -204,6 +204,12 @@ The first depth has weight 1, rising by 0.24 per depth. The bot minimizes
 total weighted loss across depths and samples. Like Strata, it replans
 after each real lock; the samples are not extra previews.
 
+Native Flint uses one thread by default. Set `FLINT_THREADS=4` to split
+forecast trials across up to four threads per decision, including the
+calling thread. This reduces latency at the cost of more total CPU time.
+Leave it unset when running many games in parallel. The same trials vote
+in the same order at every thread count. WebAssembly stays single-threaded.
+
 ### Paired comparison with default Strata
 
 The independent beams saved 1.30 pieces on 96 development pairs at 100L.

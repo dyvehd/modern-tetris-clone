@@ -11,6 +11,16 @@ type Native = WebAssembly.Exports & {
   _initialize(): void
   malloc(n: number): number
   bore_search_basalt(...args: number[]): number
+  layer_data(): number
+  layer_size(): number
+  layer_end(end: number): number
+  layer_part(lane: number, bytes: number): number
+  layer_expand(geometry: number, lane: number, first: number, end: number): number
+  layer_merge(geometry: number, lanes: number): number
+  flint_batch(split: number): number
+  flint_offset(trial: number): number
+  flint_run(geometry: number, first: number, end: number): void
+  flint_finish(): number
   intuition_line(...args: number[]): number
   intuition_choices(...args: number[]): number
 }
@@ -24,8 +34,13 @@ export type Job = {
   best?: Move
 }
 export type Reply = { id: number; best?: Move; grade?: Grade; error?: string }
+// Visible plies return one ordered list per lane. Forecasts instead
+// write their costs into disjoint slices of the sampled trial batch.
+export type Partition = { batch: Uint8Array; first: number; end: number; lane?: number }
+export type Dispatch = (part: Partition) => Promise<Uint8Array | null>
 const pose = (m: Move) => [+m.swap, m.r, m.x, m.y]
 const capacity = 256
+const pendingLayer = -3
 const stride = models.fast.length + 4
 
 // A worker owns one reactor and reuses fixed I/O buffers. Vector growth in C++
@@ -71,7 +86,7 @@ export async function createSearch(bytes: ArrayBuffer) {
     return { values, ids, logits, fast: logits(models.fast) }
   }
 
-  function advise(s: Observation, bot: number, visible: number[]) {
+  function advise(s: Observation, bot: number, visible: number[], workers: Dispatch[]) {
     const roots = placements(s.rows, s.active, false)
     if (s.canHold && (s.hold >= 0 || s.queue.length))
       roots.push(...placements(s.rows, s.hold < 0 ? s.queue[0] : s.hold, true))
@@ -103,6 +118,7 @@ export async function createSearch(bytes: ArrayBuffer) {
       bytesAt(queue, 8)[count++] = Math.log2(mask)
       mask = 127
     }
+    const batch = workers.length ? api.flint_batch(1) : 0
     const chosen = api.bore_search_basalt(
       geometry,
       board,
@@ -126,8 +142,63 @@ export async function createSearch(bytes: ArrayBuffer) {
       1,
       flint,
     )
+    if (batch) return completeSearch(batch, chosen, workers).then((index) => roots[index])
     if (chosen === -2) throw Error('Bot ran out of memory')
     return roots[Math.max(chosen, 0)]
+  }
+
+  const region = (start: number, end: number) =>
+    new Uint8Array(api.memory.buffer, start, end - start)
+
+  function run({ batch, first, end, lane }: Partition) {
+    if (lane !== undefined) {
+      region(api.layer_data(), api.layer_end(end)).set(batch)
+      const bytes = api.layer_expand(geometry, lane, first, end)
+      const ptr = api.layer_part(lane, -1)
+      return region(ptr, ptr + bytes)
+    }
+    region(api.flint_batch(0), api.flint_offset(end)).set(batch)
+    api.flint_run(geometry, first, end)
+    return region(api.flint_offset(first), api.flint_offset(end))
+  }
+
+  async function completeSearch(ptr: number, chosen: number, workers: Dispatch[]) {
+    const lanes = workers.length + 1
+    while (chosen === pendingLayer) {
+      const size = api.layer_size()
+      const boundary = (lane: number) => Math.floor((lane * size) / lanes)
+      const pending = workers.map(async (dispatch, i) => {
+        const lane = i + 1
+        const first = boundary(lane)
+        const end = boundary(lane + 1)
+        const batch = region(api.layer_data(), api.layer_end(end))
+        const result = await dispatch({ batch, first, end, lane })
+        if (result) {
+          const dest = api.layer_part(lane, result.length)
+          region(dest, dest + result.length).set(result)
+        } else api.layer_expand(geometry, lane, first, end)
+      })
+      api.layer_expand(geometry, 0, 0, boundary(1))
+      await Promise.all(pending)
+      chosen = api.layer_merge(geometry, lanes)
+    }
+    api.flint_batch(0)
+    if (chosen === -2) throw Error('Bot ran out of memory')
+    if (chosen >= -1) return Math.max(chosen, 0)
+
+    // A negative trial count requests the forecast after the visible beam.
+    const trials = -chosen
+    const boundary = (i: number) => Math.floor((i * trials) / lanes)
+    const pending = workers.map(async (dispatch, i) => {
+      const first = boundary(i)
+      const end = boundary(i + 1)
+      const result = await dispatch({ batch: region(ptr, api.flint_offset(end)), first, end })
+      if (result) region(api.flint_offset(first), api.flint_offset(end)).set(result)
+      else api.flint_run(geometry, first, end)
+    })
+    api.flint_run(geometry, boundary(workers.length), trials)
+    await Promise.all(pending)
+    return api.flint_finish()
   }
 
   function frontier(s: Observation, m: Move) {
@@ -154,29 +225,33 @@ export async function createSearch(bytes: ArrayBuffer) {
   }
 
   function grade(s: Observation, played: Move, best: Move): Grade {
-    const match = key(played) === key(best)
+    const playedKey = key(played)
+    const bestKey = key(best)
+    const match = playedKey === bestKey
     const agreed = { label: 'Best', detail: 'Matches the coach’s choice.' }
     const incomplete = { label: 'Unrated', detail: 'No comparable visible continuation.' }
     if (s.left <= 6) return match ? agreed : incomplete
-    const a = frontier(s, played)
-    if (!a) return match ? agreed : incomplete
-    let gap = 0
+    // Only a disagreement needs an immediate comparison. For a match,
+    // the surprise test can rule out Great/Brilliant without searching
+    // either continuation.
+    let playedLine, bestLine
+    let regular = agreed
     if (!match) {
-      const b = frontier(s, best)
-      if (!b) return incomplete
-      gap = Math.max(0, a.at(-1)!.cost - b.at(-1)!.cost)
+      playedLine = frontier(s, played)
+      if (!playedLine) return incomplete
+      bestLine = frontier(s, best)
+      if (!bestLine) return incomplete
+      const gap = Math.max(0, playedLine.at(-1)!.cost - bestLine.at(-1)!.cost)
+      const detail = `${gap.toFixed(2)} visible cost behind the coach at depth ${playedLine.length}.`
+      if (gap > 0.25)
+        return {
+          label: gap >= 4 ? 'Blunder' : gap >= 2 ? 'Mistake' : gap >= 1 ? 'Inaccuracy' : 'Good',
+          detail,
+        }
+      regular = { label: 'Excellent', detail }
     }
-    // Heuristic cost, not expected pieces lost. Reserve distinctions for
-    // competitive moves; the human model alone cannot recognize a blunder.
-    const detail = `${gap.toFixed(2)} visible cost behind the coach at depth ${a.length}.`
-    if (gap > 0.25)
-      return {
-        label: gap >= 4 ? 'Blunder' : gap >= 2 ? 'Mistake' : gap >= 1 ? 'Inaccuracy' : 'Good',
-        detail,
-      }
-    const regular = match ? agreed : { label: 'Excellent', detail }
     const { values, ids, logits, fast } = intuition(s)
-    const index = ids.get(key(played))
+    const index = ids.get(playedKey)
     if (index === undefined) return regular
     const natural = fast.indexOf(Math.max(...fast))
     const surprise = (fast[natural] - fast[index]) / Math.LN2
@@ -188,16 +263,20 @@ export async function createSearch(bytes: ArrayBuffer) {
       (m) => ids.get(key(m)) === natural,
     )
     if (!alt) return regular
-    const b = frontier(s, alt)
+    // Read all choice features before another search can grow WASM
+    // memory and detach the values view.
+    const delta = (j: number) => values[index * stride + 4 + j] - values[natural * stride + 4 + j]
+    const sacrifice =
+      loss > 0 &&
+      [delta(5), delta(8), delta(2), delta(26) + delta(2), delta(3), delta(30)].some((v) => v > 0)
+    const a = playedLine ?? frontier(s, played)
+    if (!a) return regular
+    const b = bestLine && key(alt) === bestKey ? bestLine : frontier(s, alt)
     if (!b) return regular
     const advantage = a.map((p, i) => b[i].cost - p.cost)
     const end = advantage.at(-1)!
     if (end <= 0) return regular
     const depth = advantage[0] < 0 ? advantage.findLastIndex((v) => v <= 0) + 2 : 0
-    const delta = (j: number) => values[index * stride + 4 + j] - values[natural * stride + 4 + j]
-    const sacrifice =
-      loss > 0 &&
-      [delta(5), delta(8), delta(2), delta(26) + delta(2), delta(3), delta(30)].some((v) => v > 0)
     const probability = 1 / fast.reduce((sum, v) => sum + Math.exp(v - fast[index]), 0)
     const features = [
       +(sacrifice && !!depth),
@@ -239,12 +318,15 @@ export async function createSearch(bytes: ArrayBuffer) {
     return visible
   }
 
-  return (job: Job): Reply => {
+  function solve(job: Job, workers: Dispatch[]) {
     const { id, state: s, bot, played } = job
     const visible = loadPosition(s)
-    const best = job.best ?? advise(s, bot, visible)
-    return { id, best, grade: played ? grade(s, played, best) : undefined }
+    const reply = (best: Move): Reply => ({ id, best, grade: played ? grade(s, played, best) : undefined })
+    const best = job.best ?? advise(s, bot, visible, workers)
+    return best instanceof Promise ? best.then(reply) : reply(best)
   }
+
+  return Object.assign((job: Job) => solve(job, []) as Reply, { solve, run })
 }
 
 function nextState(state: Observation, move: Move, sourceRows: number[]): Observation | null {

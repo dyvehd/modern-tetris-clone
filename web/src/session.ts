@@ -81,6 +81,8 @@ export function commandFor(keys: Keys, name: string) {
   )
 }
 export const instantSdf = 41
+// Max is event-driven in live play. In review it advances one move per tick.
+export const maxPlayback = 60
 export const initial = {
   keys: bindings,
   das: config.das,
@@ -186,6 +188,13 @@ export class Session {
         this.error = data.error
         this.auto = this.queuedStep = false
       } else apply(data)
+      // Only the current piece's answer can advance play. A grade or
+      // projected hint may arrive while the next decision is pending.
+      if (data.id === this.current && this.liveMax && this.ticks && this.advice) {
+        this.clock = 0
+        this.finish(this.advice)
+        return
+      }
       this.update()
     }
     this.worker.onerror = () => {
@@ -425,6 +434,9 @@ export class Session {
   get frozen() {
     return this.modal || this.review >= 0 || this.paused || this.game.over
   }
+  get liveMax() {
+    return this.auto && !this.queuedStep && this.settings.pps === maxPlayback && !this.frozen && !document.hidden
+  }
   get showIdleHint() {
     return this.settings.idleHint && !this.frozen && !this.auto && !this.queuedStep
       && this.idleTicks >= Math.ceil(this.settings.idleHintSeconds * 60)
@@ -500,6 +512,17 @@ export class Session {
     this.grounded = !fits(g.rows, p, p.x, p.y + 1)
     return true
   }
+  private playbackDue(ready: boolean) {
+    // Keep fractional progress without banking missed pieces while waiting.
+    this.clock += this.settings.pps
+    if (!ready) {
+      this.clock = Math.min(60 - this.settings.pps, this.clock)
+      return false
+    }
+    if (this.clock < 60) return false
+    this.clock -= 60
+    return true
+  }
   tick() {
     if (this.modal) return
     if (this.manualUntil && performance.now() >= this.manualUntil) {
@@ -507,8 +530,7 @@ export class Session {
       this.update()
     }
     if (this.replaying && this.review >= 0) {
-      if (++this.clock >= 60 / this.settings.pps) {
-        this.clock = 0
+      if (this.playbackDue(true)) {
         if (this.review + 1 < this.history.length) this.review++
         else this.replaying = false
         this.update()
@@ -517,10 +539,12 @@ export class Session {
     }
     if (this.frozen) return
     if (this.auto || this.queuedStep) {
+      // Keep elapsed time on the simulation clock. This path also consumes
+      // advice already available when starting or resuming Max playback.
       this.ticks++
-      if ((this.queuedStep || ++this.clock >= 60 / this.settings.pps) && this.advice) {
+      if ((this.queuedStep || this.playbackDue(!!this.advice)) && this.advice) {
+        if (this.queuedStep) this.clock = 0
         this.queuedStep = false
-        this.clock = 0
         this.finish(this.advice)
       }
       return
