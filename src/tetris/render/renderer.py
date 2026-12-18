@@ -333,7 +333,7 @@ class Renderer:
         y = 250
         self.text(mode.upper(), x, y - 40, 18, ACCENT, bold=True)
         # in cheese modes the goal counts dug garbage, not total line clears
-        if game.cfg.cheese_rows:
+        if game.cfg.cheese_rows or game.cfg.survival:
             if game.cfg.goal_lines is None:
                 dig = str(game.cheese_dug)
             else:
@@ -345,7 +345,7 @@ class Renderer:
         rows = [
             ("SCORE", f"{game.score:,}"),
             lines_row,
-            ("LEVEL", str(game.level)),
+            ("CHEESE", str(game.cheese_on_board)) if game.cfg.survival else ("LEVEL", str(game.level)),
             ("TIME", self._fmt_time(game.seconds)),
             ("PPS", f"{game.pieces_placed / game.seconds:.2f}" if game.seconds > 1 else "-"),
             ("BLOCKS", str(game.pieces_placed)),

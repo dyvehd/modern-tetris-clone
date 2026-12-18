@@ -236,6 +236,10 @@ class Advisor:
             actions.append(Action.HOLD)
         elif s.active.type is not step.piece:
             return None
+        # A cloned engine carries a private garbage RNG. A projected hint
+        # must never consult the next timed hole, even on an empty hold.
+        if s.cfg.survival and s.tick_count % s.rise_interval + len(actions) + 1 >= s.rise_interval:
+            return None
         if actions:
             s.tick(actions)
             if s.active is None or s.over:

@@ -55,7 +55,7 @@ struct VisibleLayer {
     State start;
     float weights[11];
     int8_t queue[8];
-    int count, unseen, holes, moves, draws, depth, best, size;
+    int count, unseen, stack, holes, moves, draws, depth, best, size;
     State parents[web_width];
 };
 struct ScoredLanding {
@@ -1142,7 +1142,7 @@ struct Search {
         State start;
         int8_t visible[8];
         float weights[11];
-        int count, extra, depth, unseen, n, trials, moves, fallback;
+        int count, extra, depth, unseen, stack, n, trials, moves, fallback;
         int sizes[root_limit];
         State tips[root_limit][48];
         Trial samples[15]; // 12 rounded up to a multiple of 1..7 draws
@@ -1331,6 +1331,7 @@ struct Search {
             batch.extra = extra;
             batch.depth = depth;
             batch.unseen = unseen;
+            batch.stack = stack;
             batch.n = n;
             batch.trials = trials;
             batch.moves = n_moves;
@@ -1515,6 +1516,7 @@ struct Search {
             std::copy_n(queue, count, layer.queue);
             layer.count = count;
             layer.unseen = unseen;
+            layer.stack = stack;
             layer.holes = refill_holes;
             layer.moves = n_moves;
             layer.draws = draws;
@@ -1594,7 +1596,7 @@ extern "C" int layer_part(int lane, int bytes) {
 }
 
 static Search layer_search(const int8_t *rules) {
-    Search s{Rules(rules), layer.queue, layer.count, layer.unseen, 9, web_width,
+    Search s{Rules(rules), layer.queue, layer.count, layer.unseen, layer.stack, web_width,
              false, true, {}, layer.weights, {}, {}, -1, nullptr};
     s.strategy = Strategy::Flint;
     s.refill_holes = layer.holes;
@@ -1646,7 +1648,7 @@ extern "C" int flint_offset(int trial) {
 
 extern "C" void flint_run(const int8_t *rules, int first, int end) {
     auto &b = Search::batch;
-    Search search{Rules(rules), nullptr, b.depth + 1, b.unseen, 9, 24,
+    Search search{Rules(rules), nullptr, b.depth + 1, b.unseen, b.stack, 24,
                   false, true, {}, b.weights, {}, {}, -1, nullptr};
     search.strategy = Strategy::Flint;
     if (!b.extra) search.prepare(b.start);
@@ -1686,7 +1688,10 @@ extern "C" int bore_search_basalt(const int8_t *rules, const Row *rows, const in
         // At 100% messiness, exclude the bottom visible hole. If the
         // stack is empty there is no public anchor. Keep the distribution
         // fixed even when a simulated move clears the last visible row.
-        if (always_change_hole && remaining > cheese) search.refill_holes = cheese ? rows[H - 1] : full;
+        // Survival has no spawn refill. Plan on the current field until
+        // the next timed rise exposes its hole and triggers a new search.
+        if (stack && always_change_hole && remaining > cheese)
+            search.refill_holes = cheese ? rows[H - 1] : full;
         State start{};
         std::copy_n(rows, H, start.board.begin());
         while (start.top < H && !rows[start.top]) ++start.top;

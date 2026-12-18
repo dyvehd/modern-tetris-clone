@@ -957,20 +957,34 @@ class BoreBackend(Backend):
 
     def think(self, game: Game) -> BotAdvice | None:
         from time import perf_counter
-        from ..ai.cheese import CheeseEnv, _observe
+        from ..ai.cheese import CheeseEnv, Obs, _observe
+        from ..engine.constants import PREVIEW_COUNT
 
         cfg = game.cfg
-        if game.active is None or game.over or not cfg.cheese_rows or cfg.goal_lines is None:
+        if game.active is None or game.over:
             return None
-        env = CheeseEnv(
-            level=cfg.goal_lines,
-            stack=cfg.cheese_rows,
-            messiness=cfg.cheese_messiness,
-            hold_enabled=cfg.hold_enabled,
-            refill_on_clear=cfg.cheese_refill_on_clear,
-        )
+        if cfg.survival:
+            # A distant horizon keeps Flint in cruise, even with no
+            # current cheese. Zero stack means no refill on placement.
+            obs = Obs(
+                rows=tuple(game.rows), active=game.active.type, hold=game.hold_type,
+                can_hold=game.can_hold, queue=tuple(game.queue[:PREVIEW_COUNT]),
+                cheese_on_board=game.cheese_on_board, cheese_dug=game.cheese_dug,
+                goal=game.cheese_dug + 1_000_000, pieces_placed=game.pieces_placed,
+                allow_180=True, stack=0, hold_enabled=cfg.hold_enabled,
+            )
+        elif cfg.cheese_rows and cfg.goal_lines is not None:
+            obs = _observe(game, CheeseEnv(
+                level=cfg.goal_lines,
+                stack=cfg.cheese_rows,
+                messiness=cfg.cheese_messiness,
+                hold_enabled=cfg.hold_enabled,
+                refill_on_clear=cfg.cheese_refill_on_clear,
+            ))
+        else:
+            return None
         start = perf_counter()
-        decision, moves, costs = self._agent.analyze(_observe(game, env))
+        decision, moves, costs = self._agent.analyze(obs)
         elapsed = (perf_counter() - start) * 1000
         candidates = [
             BotCandidate(p.piece, hold, p.cells, -cost)

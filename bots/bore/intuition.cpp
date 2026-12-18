@@ -2,20 +2,28 @@
 #include "search.cpp"
 #include <cmath>
 
+// A negative remaining count represents timed Survival. There is no
+// finish bonus and no hidden stack at the next spawn.
+static Search review_search(const int8_t *geometry, const int8_t *queue, int count,
+                            int cheese, int remaining, int width, bool hold, const float *weights) {
+    bool timed = remaining < 0;
+    return Search{Rules(geometry), queue, count, timed ? H : remaining - cheese, timed ? 0 : 9,
+                  width, false, hold, {}, weights, {}, {}, -1, nullptr};
+}
+
 // Each row starts with swap and four sorted cell indices, not a rotation:
 // translated S/Z/I poses are one choice. No replay outcome enters the score.
 extern "C" int intuition_choices(const int8_t *geometry, const Row *board,
         int cheese, int remaining, int hold, const int8_t *queue,
         int hold_enabled, const float *weights, float *output, int capacity) {
-    Search search{Rules(geometry), queue, 3, remaining - cheese, 9, 0, false, bool(hold_enabled),
-                  {}, weights, {}, {}, -1, nullptr};
+    Search search = review_search(geometry, queue, 3, cheese, remaining, 0, hold_enabled, weights);
     search.strategy = Strategy::Flint;
     State s{};
     std::copy_n(board, H, s.board.begin());
     while (s.top < H && !s.board[s.top]) ++s.top;
     s.cheese = cheese;
     s.hold = hold;
-    if (search.unseen) search.refill_holes = s.board.back();
+    if (search.stack && search.unseen) search.refill_holes = s.board.back();
     search.prepare(s);
     Columns cols(s);
     int n = 0;
@@ -80,15 +88,14 @@ struct ReviewPly {
 extern "C" int intuition_line(const int8_t *geometry, const Row *board,
         int cheese, int remaining, int hold, const int8_t *queue, const int8_t *forced,
         const float *weights, int width, ReviewPly *out) {
-    Search search{Rules(geometry), queue, 6, remaining - cheese, 9, width, false, true,
-                  {}, weights, {}, {}, -1, nullptr};
+    Search search = review_search(geometry, queue, 6, cheese, remaining, width, true, weights);
     search.strategy = Strategy::Flint;
     State start{};
     std::copy_n(board, H, start.board.begin());
     while (start.top < H && !start.board[start.top]) ++start.top;
     start.cheese = cheese;
     start.hold = hold;
-    if (search.unseen) search.refill_holes = start.board.back();
+    if (search.stack && search.unseen) search.refill_holes = start.board.back();
     search.prepare(start);
     float first_cost;
     search.root_costs = &first_cost;

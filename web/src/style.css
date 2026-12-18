@@ -323,6 +323,9 @@ small {
   font: 700 calc(var(--u) * 1.9) / 1 var(--display);
   color: #ebddff;
 }
+.stats div:first-child strong.duration {
+  font-size: calc(var(--u) * 1.1);
+}
 em {
   color: #aea9c7;
   font-style: normal;
@@ -551,6 +554,11 @@ p {
 }
 .Unrated {
   color: #c9c9d3;
+}
+.survival-rule {
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
 }
 .status {
   color: #ff9fbc;

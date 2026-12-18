@@ -11,6 +11,7 @@ from conftest import hard_drop, make_game, place
 
 from tetris.config import AppConfig, make_mode_config
 from tetris.engine.constants import FIELD_H, FIELD_W, FULL_ROW, PieceType
+from tetris.engine.game import Action, Game
 
 
 def hole_of(row: int) -> int:
@@ -235,6 +236,76 @@ def test_infinite_cheese_refills_forever():
     game._cheese_refill()
     assert game.cheese_on_board == 9
     assert not game.over
+
+
+def test_survival_rises_from_empty_to_topout_while_idle():
+    base = AppConfig()
+    base.rules.cheese_rows = 10
+    rules, _ = make_mode_config("Survival", base)
+    # Isolate overflow from the normal lock-out of a piece supported by
+    # the last few rows. The default lock delay is covered separately.
+    rules.lock_delay_ms = 5000
+    game = Game(rules, seed=27)
+    assert not any(game.rows)
+    for second in range(1, 22):
+        previous = game.rows.copy()
+        for _ in range(59):
+            game.tick()
+        assert game.rows == previous
+        assert not game.over
+        game.tick()
+        assert game.cheese_on_board == second
+        assert game.rows[:-1] == previous[1:]
+        assert game.rows[-1].bit_count() == 9
+        if second > 1:
+            assert game.rows[-1] != previous[-1]
+    assert game.over and not game.won and game.seconds == 21
+
+
+def test_survival_contact_with_rising_stack_starts_lock_delay():
+    rules, _ = make_mode_config("Survival", AppConfig())
+    game = Game(rules, seed=27)
+    for _ in range(21 * 60):
+        game.tick()
+        if game.over:
+            break
+    assert game.over and not game.won
+    assert game.pieces_placed == 1
+    assert game.cheese_on_board == game.tick_count // 60
+    assert game.tick_count % 60 == game.lock_delay_ticks - 1
+
+
+def test_survival_digs_and_regular_clears_do_not_defer_a_rise():
+    rules, _ = make_mode_config("Survival", AppConfig())
+    game = Game(rules, seed=7)
+    for _ in range(60):
+        game.tick()
+    # Drop a vertical I through three player rows and one cheese hole.
+    x = hole_of(game.rows[-1])
+    game.rows[-4:-1] = [FULL_ROW ^ (1 << x)] * 3
+    game.active.type = PieceType.I
+    game.active.rot = 1
+    game.active.x = x - 2
+    game.tick([Action.HARD_DROP])
+    assert (game.lines, game.cheese_dug, game.cheese_on_board) == (4, 1, 0)
+    assert not any(game.rows) and not game.over
+    for _ in range(58):
+        game.tick()
+    assert not any(game.rows)
+    game.tick([Action.HOLD])
+    assert game.cheese_on_board == 1
+    game.tick([Action.HARD_DROP])
+    assert game.cheese_on_board == 1
+
+
+def test_survival_clock_runs_through_entry_delay():
+    rules, _ = make_mode_config("Survival", AppConfig())
+    rules.are_ms = 1500
+    game = Game(rules, seed=9)
+    game.tick([Action.HARD_DROP])
+    for _ in range(59):
+        game.tick()
+    assert game.active is None and game.cheese_on_board == 1
 
 
 # --- mode presets / config ---------------------------------------------------

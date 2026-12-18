@@ -30,7 +30,7 @@ from dataclasses import dataclass
 
 from ..ai.movegen import Placement, enumerate_placements
 from ..ai.pathfinder import find_path
-from ..engine.constants import PieceType
+from ..engine.constants import PieceType, TICKS_PER_SEC
 from ..engine.game import Action, Game
 from .advisor import Advisor, piece_token
 from .annotation import AccuracyStats, MoveQuality, annotate
@@ -155,6 +155,9 @@ class Trainer:
 
     # ------------------------------------------------------------------- tick
 
+        if game.cfg.survival:
+            # The calibrated race rating only applies to finite dig goals.
+            return
     def tick(self, game: Game, events: list[dict]) -> list[dict]:
         """One logic tick of trainer logic, AFTER ``game.tick``.
 
@@ -167,6 +170,10 @@ class Trainer:
 
         # 1. player placements: annotate, maybe auto-undo (live feedback)
         for ev in events:
+            if game.cfg.survival and ev.get("kind") == "garbage":
+                self._auto_queue.clear()
+                self._token = ()
+                self.last_advice = None
             if ev.get("kind") == "lock":
                 self._on_player_lock(ev)
             elif ev.get("kind") == "hold":
@@ -238,8 +245,24 @@ class Trainer:
         """Step mode: the hard-drop key was pressed — one bot move."""
         self._stepped = True
 
+    def survival_input(self, game: Game) -> Action | None:
+        """Consume bot inputs on real ticks, not extra ticks that speed up rises."""
+        if not self.cfg.automove or not self.cfg.ai_on:
+            self._auto_queue.clear()
+        if self._auto_queue and (game.tick_count + 1) % game.rise_interval:
+            return self._auto_queue.pop(0)
+        return None
+
     def _do_automove(self, game: Game) -> list[dict]:
         extra: list[dict] = []
+        if game.cfg.survival and not game.cheese_on_board and not self.cfg.step_mode:
+            self._auto_accum = 0.0
+            return []
+        if game.cfg.survival and self._auto_queue:
+            # Navigation consumes regular ticks too; the next placement's
+            # pacing budget is already running.
+            self._auto_accum += 1 / TICKS_PER_SEC
+            return []
         if self._auto_queue:
             # animate: one input per tick through the real engine
             action = self._auto_queue.pop(0)
@@ -264,9 +287,14 @@ class Trainer:
             if self._auto_accum < 1.0 / max(self.cfg.automove_pps, 0.05):
                 return []
         path = self._path_for(game, self.last_advice)
-        self._auto_accum = 0.0
         if not path:
             return []
+        if game.cfg.survival and game.tick_count % game.rise_interval + len(path) >= game.rise_interval:
+            # Don't start a path whose landing will change halfway through.
+            # The advisor will re-plan from the new board after the rise.
+            self._stepped = self.cfg.step_mode
+            return []
+        self._auto_accum = 0.0
         self._auto_queue = list(path)
         return []
 

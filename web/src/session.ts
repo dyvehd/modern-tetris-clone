@@ -7,6 +7,7 @@ import {
   lock,
   move,
   observe,
+  rise,
   type Game,
   type Move,
   type Motion,
@@ -91,6 +92,7 @@ export const initial = {
   infiniteHold: false,
   bot: flint,
   pps: 2,
+  cheeseInterval: 1,
   hint: true,
   idleHint: false,
   idleHintSeconds: 5,
@@ -136,6 +138,8 @@ export class Session {
   audio = new AudioBank()
   game = createGame()
   start = structuredClone(this.game)
+  private opening = this.start
+  private intervalStart = 0
   history: Turn[] = []
   private sessions: Turn[][] = [this.history]
   private sessionIndex = 0
@@ -210,10 +214,11 @@ export class Session {
     this.worker.postMessage({ ...job, id })
     return id
   }
-  private ask() {
+  private ask(refresh = false) {
     const g = this.game
     this.advice = undefined
-    this.clearManualHint()
+    if (refresh && !g.over) this.manualPlan = []
+    else this.clearManualHint()
     if (this.hintRequest) this.pending.delete(this.hintRequest)
     this.hintRequest = undefined
     this.hintPlan = undefined
@@ -234,7 +239,7 @@ export class Session {
     this.manualUntil = 0
   }
   private triggerHint() {
-    if (this.frozen || this.auto || this.queuedStep) return
+    if (this.frozen || (this.auto && !this.waitingForCheese) || this.queuedStep) return
     const now = performance.now()
     if (this.manualUntil && now >= this.manualUntil) this.clearManualHint()
     this.manualDepth = Math.min(1 + this.game.queue.length, this.manualDepth + 1)
@@ -259,7 +264,7 @@ export class Session {
         })
       }
       extend(observe(this.game, this.settings.infiniteHold), best)
-      this.manualUntil = performance.now() + 4500
+      if (!this.manualUntil) this.manualUntil = performance.now() + 4500
     }
     this.revealHints()
   }
@@ -269,8 +274,9 @@ export class Session {
     if (count !== this.manualPlan.length) this.manualPlan = steps.slice(0, count)
   }
   configure(patch: Partial<Settings>) {
-    const { bot, infiniteHold } = this.settings
+    const { bot, infiniteHold, cheeseInterval } = this.settings
     this.settings = { ...this.settings, ...patch }
+    if (this.settings.cheeseInterval !== cheeseInterval) this.intervalStart = this.ticks
     localStorage.setItem('controls', JSON.stringify(this.settings))
     this.audio.volume = this.settings.volume
     if (!this.settings.flash) this.feedback = this.feedbackTurn = undefined
@@ -299,17 +305,23 @@ export class Session {
       if (this.hintPlan) this.hintPlan.steps[0].swap = false
     } else this.ask()
   }
-  restart(goal = this.game.goal) {
+  restart(goal: number | 'survival' = this.game.survival ? 'survival' : this.game.goal) {
     this.redoStack.length = 0
     this.sessions.length = this.sessionIndex + 1
-    if (this.history.length) {
+    // Survival history belongs to one run and one garbage sequence.
+    if (this.game.survival || goal === 'survival') {
+      this.history = []
+      this.sessions = [this.history]
+      this.sessionIndex = 0
+    } else if (this.history.length) {
       this.sessions.push([])
       this.sessionIndex = this.sessions.length - 1
       this.history = this.sessions[this.sessionIndex]
     }
     this.game = createGame(goal)
     this.start = structuredClone(this.game)
-    this.ticks = this.clock = 0
+    this.opening = this.start
+    this.intervalStart = this.ticks = this.clock = 0
     this.review = -1
     this.message = this.error = ''
     this.auto = this.queuedStep = this.paused = this.replaying = false
@@ -337,9 +349,13 @@ export class Session {
     const previous = this.history.pop()
     if (!previous) return
     this.redoStack.push({ turn: previous, session: this.sessionIndex })
-    this.start = previous.undoBefore ?? previous.before
+    // Survival's pre-move grading board includes rises since the last
+    // lock. Restore the last lock itself, including both random streams.
+    this.start = previous.before.survival
+      ? this.history.at(-1)?.after ?? this.opening
+      : previous.undoBefore ?? previous.before
     this.game = structuredClone(this.start)
-    this.ticks = this.history.at(-1)?.tick ?? 0
+    if (!this.game.survival) this.ticks = this.history.at(-1)?.tick ?? 0
     this.paused = false
     this.seek(-1)
     this.message = ''
@@ -355,7 +371,7 @@ export class Session {
     this.history.push(entry.turn)
     this.start = entry.turn.after
     this.game = structuredClone(entry.turn.after)
-    this.ticks = entry.turn.tick
+    if (!this.game.survival) this.ticks = entry.turn.tick
     this.paused = false
     this.seek(-1)
     this.message = ''
@@ -434,8 +450,12 @@ export class Session {
   get frozen() {
     return this.modal || this.review >= 0 || this.paused || this.game.over
   }
+  get waitingForCheese() {
+    return this.auto && this.game.survival && !this.game.cheese
+  }
   get liveMax() {
-    return this.auto && !this.queuedStep && this.settings.pps === maxPlayback && !this.frozen && !document.hidden
+    return this.auto && !this.queuedStep && this.settings.pps === maxPlayback
+      && !this.waitingForCheese && !this.frozen && !document.hidden
   }
   get showIdleHint() {
     return this.settings.idleHint && !this.frozen && !this.auto && !this.queuedStep
@@ -512,6 +532,28 @@ export class Session {
     this.grounded = !fits(g.rows, p, p.x, p.y + 1)
     return true
   }
+  private survivalRise() {
+    const g = this.game
+    const y = g.piece.y
+    rise(g)
+    this.lowest += g.piece.y - y
+    this.grounded = !fits(g.rows, g.piece, g.piece.x, g.piece.y + 1)
+    // Grade against the new board, retaining the original pre-hold queue.
+    // Never mutate an earlier turn's saved afterstate.
+    this.start = structuredClone(this.start)
+    rise(this.start)
+    if (this.repeatHold) {
+      rise(this.repeatHold.before)
+      this.repeatHold.best = undefined
+    }
+    this.original = undefined
+    if (g.over) {
+      this.auto = this.queuedStep = false
+      this.audio.play('lose')
+    }
+    this.ask(true)
+    this.update()
+  }
   private playbackDue(ready: boolean) {
     // Keep fractional progress without banking missed pieces while waiting.
     this.clock += this.settings.pps
@@ -538,10 +580,20 @@ export class Session {
       return
     }
     if (this.frozen) return
+    if (this.game.survival || this.ticks || this.inputs.length || this.auto || this.queuedStep)
+      this.ticks++
+    if (this.game.survival && (this.ticks - this.intervalStart) % Math.round(this.settings.cheeseInterval * 60) === 0) {
+      this.survivalRise()
+      if (this.game.over) return
+    }
     if (this.auto || this.queuedStep) {
       // Keep elapsed time on the simulation clock. This path also consumes
       // advice already available when starting or resuming Max playback.
-      this.ticks++
+      if (this.game.survival && this.ticks % 6 === 0) this.update()
+      if (this.waitingForCheese) {
+        this.clock = 0
+        return
+      }
       if ((this.queuedStep || this.playbackDue(!!this.advice)) && this.advice) {
         if (this.queuedStep) this.clock = 0
         this.queuedStep = false
@@ -549,7 +601,6 @@ export class Session {
       }
       return
     }
-    if (this.ticks || this.inputs.length) this.ticks++
     const dir = this.direction(),
       das = Math.max(1, Math.round(this.settings.das * 0.06)),
       arr = Math.round(this.settings.arr * 0.06)

@@ -110,6 +110,8 @@ class GameConfig:
     # a miss. TETR.IO-style (True) refills fully even on clears.
     cheese_refill_on_clear: bool = False
     jstris_lock: bool = False  # L2/L3 time limits instead of a move budget
+    survival: bool = False
+    cheese_interval: float = 1.0  # seconds between Survival rises
 
 
 @dataclass
@@ -209,6 +211,12 @@ class Game:
         self.are_ticks = max(0, ms_to_ticks(self.cfg.are_ms))
         self.clear_delay_ticks = max(0, ms_to_ticks(self.cfg.line_clear_delay_ms))
         self.garbage_delay_ticks = max(0, ms_to_ticks(self.cfg.garbage_delay_ms))
+        if self.cfg.survival:
+            if not math.isfinite(self.cfg.cheese_interval) or self.cfg.cheese_interval < 0.1:
+                raise ValueError("Cheese interval must be at least 0.1 seconds")
+            self.rise_interval = round(self.cfg.cheese_interval * TICKS_PER_SEC)
+            # Capture the same opening even if the first input is hold/drop.
+            self._spawn(frozenset())
 
     # ------------------------------------------------------------------ util
 
@@ -241,6 +249,12 @@ class Game:
             return
         self.events = []
         self.tick_count += 1
+        # The clock runs through entry/clear delay. Process the boundary
+        # before inputs, so even a hard drop on the boundary can't defer a rise.
+        if self.cfg.survival and self.tick_count % self.rise_interval == 0:
+            self._survival_rise()
+            if self.over:
+                return
 
         if self.active is None:
             if self.spawn_delay > 0:
@@ -424,7 +438,7 @@ class Game:
 
         cleared = B.full_rows(self.rows)
         n = len(cleared)
-        if self.cfg.cheese_rows:
+        if self.cfg.cheese_rows or self.cfg.survival:
             # a cleared row that contained garbage counts as dug cheese
             dug = sum(-2 in self.styles[i] for i in cleared)
             self.cheese_on_board -= dug
@@ -577,6 +591,20 @@ class Game:
         self._cheese_hole = hole
         return hole
 
+    def _survival_rise(self) -> None:
+        self.cheese_on_board += 1
+        self._rise([self._next_cheese_hole()], -2)
+        if self.over:
+            return
+        if self.rows[VISIBLE_TOP - 1]:
+            self._game_over(won=False)
+            return
+        p = self.active
+        if p is not None and B.collides(self.rows, p.type, p.rot, p.x, p.y):
+            # Carry a grounded piece without granting a fresh lock delay.
+            p.y -= 1
+            self.lowest_y -= 1
+
     def _cheese_target(self) -> int:
         target = cheese_refill_target(
             self.cfg.cheese_rows, self._cheese_last_clear, self.cfg.cheese_refill_on_clear
@@ -589,7 +617,7 @@ class Game:
         """Cheese (dig) mode: rise new garbage rows so the stack holds the
         target number of cheese rows. Called once per spawned piece (and at
         game start), so the stack only shrinks on a tick you actually clear."""
-        if not self.cfg.cheese_rows or self.over:
+        if self.cfg.survival or not self.cfg.cheese_rows or self.over:
             return
         count = self._cheese_target() - self.cheese_on_board
         if count <= 0:

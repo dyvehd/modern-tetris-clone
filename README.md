@@ -88,7 +88,7 @@ python3 -m venv .venv && .venv/bin/pip install -e ".[game,dev]"   # or: uv pip i
 
 Modes: **Marathon** (Guideline curve gravity, 150 lines), **Sprint 40 Lines**
 (0.02G), **Cheese 10 / 18 / 100 / ∞** (dig races, see below), **100L Cheese
-Trainer** (dig 100 lines at 0G with an AI beside you — see below), **Zen**
+Trainer** (dig 100 lines at 0G with an AI beside you), **Survival**, **Zen**
 (endless 0.02G, `Ctrl+Z` undo), **Zen 0G** (endless, no gravity — pieces
 stay where you move them; they only lock via lock delay against the stack or
 a hard drop), **VS Sandbox** (garbage trainer: sends 4 rows every 15 s). The
@@ -98,6 +98,26 @@ queue, hold and score revert with it. The history survives restarts:
 `R` then `Ctrl+Z` reaches into the game you just left, and `Ctrl+Z` on the
 game-over screen steps back out of a top-out (TETR.IO zen behaviour).
 The zen modes are also **mouse-editable sandboxes** (see below).
+
+### Survival
+
+Select **Survival** in the web trainer's mode menu or on the desktop start
+screen. The board starts empty. A messy row rises every second by default,
+even if you never touch a key. Set **Cheese interval (s)** in the browser,
+or use Left/Right on Survival in the desktop menu (minimum 0.1 seconds).
+Clears, combos and holds don't change the clock. There is no refill or
+finish line: your result is time survived until top-out. Pause stops the clock.
+
+`Ctrl+Z` restores the board immediately after the preceding placement, or
+the original empty board if you undo the first placement. The same cheese
+holes will repeat, but elapsed time and the countdown to the next row keep
+running. With **Move ratings** enabled, the web trainer's **Retry mistakes**
+uses the same undo for manual moves rated Mistake or Blunder.
+
+Flint waits when there is no cheese, then digs at the selected playback
+speed. Try 2–3 PPS. Each rise refreshes the advice. You can still request
+a hint (backquote in the browser) or step through a move on an empty field.
+On desktop, use F2 for shadows and F4 for automove.
 
 ### Cheese race (dig mode)
 

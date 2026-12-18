@@ -26,7 +26,7 @@ from .config import (
 )
 from .engine import board as B
 from .engine.constants import PIECE_LETTERS, piece_from_letter
-from .engine.game import Btn, Game
+from .engine.game import Action, Btn, Game
 from .input import InputConfig, InputController, InputLogger
 from .render.renderer import Renderer
 
@@ -209,7 +209,9 @@ class App:
             while running:
                 dt = clock.tick(60) / 1000.0
                 running = self.handle_events()
-                acc = min(acc + dt, 0.25)
+                acc += dt
+                if not (self.game and self.game.cfg.survival and self.state == self.STATE_PLAY):
+                    acc = min(acc, 0.25)
                 while acc >= FIXED_DT:
                     self.logic_tick()
                     acc -= FIXED_DT
@@ -229,19 +231,26 @@ class App:
         else:
             rules.soft_drop_factor = self.cfg.input.sdf
         seed = random.randrange(1 << 62)  # recorded in the input log: replayable
+        if rules.survival or (self.game and self.game.cfg.survival):
+            self._undo_stack.clear()
         self.game = Game(rules, seed=seed)
         self.trainer = trainer
         self._trainer_ticks = 0
+        self._step_down = False
         self.undo_enabled = bool(MODES[mode].get("undo", False))
         if not self.undo_enabled:
             self._undo_stack.clear()  # the history belongs to zen-style modes
-        # the AI cheese trainer (100L trainer mode)
+        # Both trainers share controls; Survival prefers native Flint.
         if MODES[mode].get("ai_trainer"):
-            if self.ai_trainer is None:
-                from .trainer.trainer import Trainer, TrainerConfig
+            from .ai.bore import _LIBRARY
+            from .trainer.trainer import Trainer, TrainerConfig
 
-                self.ai_trainer = Trainer(TrainerConfig())
+            prefer_flint = rules.survival and _LIBRARY.exists()
+            if self.ai_trainer is None:
+                self.ai_trainer = Trainer(TrainerConfig(backend="flint" if prefer_flint else "cheese-beam"))
                 self.ai_trainer.set_undo_hook(self._trainer_undo)
+            elif prefer_flint and self.ai_trainer.cfg.backend != "flint":
+                self.ai_trainer.set_backend("flint")
             self.ai_trainer.on_restart()
         elif self.ai_trainer is not None:
             self.ai_trainer.close()
@@ -254,7 +263,7 @@ class App:
         # per-game undo bookkeeping restarts with the new game, but the
         # history itself survives restarts: R then Ctrl+Z reaches into the
         # game you just left, top-out included (TETR.IO zen behaviour)
-        self._spawn_snapshot = None
+        self._spawn_snapshot = self.game.clone() if rules.survival else None
         self._last_undo_active = None
         self._undo_pieces = 0
         self.renderer.popups = []
@@ -327,9 +336,10 @@ class App:
         from .trainer.backends import available_backends
 
         if key == pygame.K_PERIOD and not cfg.automove and self.game is not None:
-            from .engine.game import Action
-
-            self.game.tick([Action.GRAVITY_STEP])
+            if self.game.cfg.survival:
+                self._step_down = True
+            else:
+                self.game.tick([Action.GRAVITY_STEP])
             return True
         if key == pygame.K_F1:
             cfg.toggle("ai")
@@ -374,7 +384,15 @@ class App:
         True if a snapshot was restored."""
         if not self._undo_stack:
             return False
-        self.game = self._undo_stack.pop()
+        restored = self._undo_stack.pop()
+        if restored.cfg.survival:
+            # Rewind the board and RNGs, never the rise schedule.
+            restored.tick_count = self.game.tick_count
+            self.controller.release_all()
+            self._step_down = False
+            if self.ai_trainer is not None:
+                self.ai_trainer.on_undo()
+        self.game = restored
         self._last_undo_active = self.game.active
         self._spawn_snapshot = self.game.clone()
         self._undo_pieces = self.game.pieces_placed
@@ -432,6 +450,9 @@ class App:
                 self.mode_idx = (self.mode_idx - 1) % len(self.modes)
             elif key == pygame.K_DOWN:
                 self.mode_idx = (self.mode_idx + 1) % len(self.modes)
+            elif key in (pygame.K_LEFT, pygame.K_RIGHT) and self.modes[self.mode_idx] == "Survival":
+                delta = 0.1 if key == pygame.K_RIGHT else -0.1
+                self.cfg.rules.cheese_interval = max(0.1, round(self.cfg.rules.cheese_interval + delta, 1))
             elif key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
                 self.start_game()
             elif key == pygame.K_s:
@@ -798,6 +819,13 @@ class App:
             return  # the queue dialog freezes the game while open
         game = self.game
         actions, held = self.controller.update()
+            if game.cfg.survival:
+                action = self.ai_trainer.survival_input(game)
+                if action is not None:
+                    actions = [action]
+                elif self._step_down:
+                    actions = [*actions, Action.GRAVITY_STEP]
+                self._step_down = False
         game.tick(actions, held)
         if self.keylog is not None:  # identity compare; writes on spawn only
             self.keylog.check_piece(game.active)
@@ -805,7 +833,14 @@ class App:
         # zen undo bookkeeping: a placement moves the placed piece's spawn
         # snapshot onto the undo stack; a spawn refreshes the held snapshot
         # (both can happen in the same tick — order matters)
-        if self.undo_enabled and not game.over:
+        if game.cfg.survival:
+            # Holds and timed rises must never replace the lock checkpoint.
+            if game.pieces_placed > self._undo_pieces:
+                self._undo_stack.append(self._spawn_snapshot)
+                del self._undo_stack[:-MAX_UNDO]
+                self._undo_pieces = game.pieces_placed
+                self._spawn_snapshot = game.clone()
+        elif self.undo_enabled and not game.over:
             if game.pieces_placed > self._undo_pieces and self._spawn_snapshot is not None:
                 self._undo_pieces = game.pieces_placed
                 self._undo_stack.append(self._spawn_snapshot)
@@ -859,10 +894,9 @@ class App:
         # flipped again on top of it, every frame.)
         if self.state == self.STATE_SETTINGS:
             self.renderer.draw_settings(self._settings_items(), self.capture_field is not None)
-        elif self.state == self.STATE_MENU:
-            self.renderer.draw_menu(self.modes, self.mode_idx, [MODES[m]["desc"] for m in self.modes])
-        elif self.game is None:
-            self.renderer.draw_menu(self.modes, self.mode_idx, [MODES[m]["desc"] for m in self.modes])
+        elif self.state == self.STATE_MENU or self.game is None:
+            descs = [MODES[m]["desc"].format(interval=self.cfg.rules.cheese_interval) for m in self.modes]
+            self.renderer.draw_menu(self.modes, self.mode_idx, descs)
         elif self.state == self.STATE_OVER:
             self.renderer.draw(self.game, self.modes[self.mode_idx])
             self.renderer.draw_game_over(self.game, self.modes[self.mode_idx],

@@ -97,6 +97,12 @@ MODES: dict[str, dict] = {
         "rules": {"gravity_g": 0.02, "goal_lines": None, "cheese_rows": 9},
         "desc": "Endless digging — the cheese stack never runs out",
     },
+    "Survival": {
+        "rules": {"gravity_g": 0.0, "gravity_curve": False, "goal_lines": None, "survival": True},
+        "ai_trainer": True,
+        "undo": True,
+        "desc": "Survive rising garbage. Left/right: Cheese interval {interval:g} s",
+    },
     "Zen": {
         "rules": {"gravity_g": 0.02, "goal_lines": None},
         "undo": True,
@@ -122,6 +128,7 @@ MODES: dict[str, dict] = {
 def make_mode_config(mode: str, base: AppConfig) -> tuple[GameConfig, bool]:
     preset = MODES[mode]
     overrides = dict(preset.get("rules", {}))
+    overrides.setdefault("survival", False)
     # a user-set [rules] cheese_rows (e.g. 10, four-tris/Techmino style)
     # wins over the 9-row Jstris preset in the cheese modes — but must not
     # leak into non-cheese modes

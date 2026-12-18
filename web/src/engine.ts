@@ -13,6 +13,7 @@ export type Observation = {
   holdUsed: boolean
   queue: number[]
   cheese: number
+  survival?: boolean
   left: number
   placed: number
 }
@@ -112,6 +113,7 @@ export type Game = {
   hole: number
   placed: number
   cheese: number
+  survival: boolean
   left: number
   goal: number
   dug: number
@@ -133,21 +135,33 @@ function deal(g: Game) {
   }
   return g.queue.shift()!
 }
-function refill(g: Game, clear: boolean) {
-  while (g.cheese < Math.min(g.left, clear ? 3 : 9)) {
-    if (g.rows[0]) g.over = true
-    let hole = roll(g, 'garbageSeed', g.hole < 0 ? 10 : 9)
-    if (g.hole >= 0 && hole >= g.hole) hole++
-    g.hole = hole
-    g.rows.copyWithin(0, 1)
-    g.rows[39] = 1023 ^ (1 << hole)
-    g.tiles.copyWithin(0, 10)
-    g.tiles.fill(8, 390)
-    g.tiles[390 + hole] = 0
-    g.cheese++
-  }
+function addCheese(g: Game) {
+  if (g.rows[0]) g.over = true
+  let hole = roll(g, 'garbageSeed', g.hole < 0 ? 10 : 9)
+  if (g.hole >= 0 && hole >= g.hole) hole++
+  g.hole = hole
+  g.rows.copyWithin(0, 1)
+  g.rows[39] = 1023 ^ (1 << hole)
+  g.tiles.copyWithin(0, 10)
+  g.tiles.fill(8, 390)
+  g.tiles[390 + hole] = 0
+  g.cheese++
 }
-export function createGame(goal = 100, seed = crypto.getRandomValues(new Uint32Array(1))[0]) {
+function refill(g: Game, clear: boolean) {
+  if (g.survival) return
+  while (g.cheese < Math.min(g.left, clear ? 3 : 9)) addCheese(g)
+}
+
+// A timed rise moves the stack, not a piece floating above it. Lift a
+// touching piece with its support, without resetting its lock delay.
+export function rise(g: Game) {
+  addCheese(g)
+  if (!fits(g.rows, g.piece)) g.piece = { ...g.piece, y: g.piece.y - 1 }
+  if (g.rows[19] || !fits(g.rows, g.piece)) g.over = true
+}
+
+export function createGame(mode: number | 'survival' = 100, seed = crypto.getRandomValues(new Uint32Array(1))[0]) {
+  const goal = mode === 'survival' ? Infinity : mode
   const g: Game = {
     rows: new Uint16Array(40),
     tiles: new Uint32Array(400),
@@ -161,6 +175,7 @@ export function createGame(goal = 100, seed = crypto.getRandomValues(new Uint32A
     hole: -1,
     placed: 0,
     cheese: 0,
+    survival: mode === 'survival',
     left: goal,
     goal,
     dug: 0,
@@ -179,6 +194,7 @@ export function observe(g: Game, infiniteHold = false): Observation {
     holdUsed: !g.canHold,
     queue: g.queue,
     cheese: g.cheese,
+    survival: g.survival,
     left: Number.isFinite(g.left) ? g.left : endlessSearchLeft,
     placed: g.placed,
   }

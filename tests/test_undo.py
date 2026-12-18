@@ -158,3 +158,75 @@ def test_history_does_not_leak_into_non_undo_modes():
     assert app._undo_stack == []
     _undo_key(app)  # a no-op: sprint has no undo
     assert app.game.pieces_placed == 0
+
+
+def test_survival_undo_restores_last_drop_and_hole_stream_not_clock():
+    app = _app_for("Survival")
+    try:
+        opening = app.game.clone()
+        while app.game.tick_count < 60:
+            app.logic_tick()
+        first = app.game.rows[-1]
+        _hard_drop(app)
+        checkpoint = app.game.clone()
+        app.controller.press(Btn.HOLD)
+        app.logic_tick()
+        app.controller.release(Btn.HOLD)
+        while app.game.tick_count < 120:
+            app.logic_tick()
+        second = app.game.rows[-1]
+        _hard_drop(app)
+        while app.game.tick_count < 179:
+            app.logic_tick()
+        _undo_key(app)
+        assert app.game.tick_count == 179
+        assert app.game.rows == checkpoint.rows
+        assert app.game.styles == checkpoint.styles
+        assert app.game.queue == checkpoint.queue
+        assert app.game.active == checkpoint.active
+        assert app.game.hold_type == checkpoint.hold_type
+        app.logic_tick()
+        assert app.game.rows[-1] == second
+        assert app.game.cheese_on_board == 2
+
+        while app.game.tick_count < 235:
+            app.logic_tick()
+        _undo_key(app)
+        assert app.game.tick_count == 235
+        assert app.game.rows == opening.rows
+        assert app.game.active == opening.active
+        assert app.game.cheese_on_board == app.game.pieces_placed == 0
+        for _ in range(4):
+            app.logic_tick()
+        assert not any(app.game.rows)
+        app.logic_tick()
+        assert app.game.rows[-1] == first
+        for _ in range(60):
+            app.logic_tick()
+        assert app.game.rows[-2:] == [first, second]
+    finally:
+        app.ai_trainer.close()
+
+
+def test_survival_custom_interval_preserves_phase_after_first_undo():
+    app = _app_for("Survival")
+    try:
+        app.state = App.STATE_MENU
+        for _ in range(5):
+            app.handle_key(pygame.K_LEFT, pygame.event.Event(pygame.KEYDOWN, key=pygame.K_LEFT))
+        app.start_game()
+        for _ in range(30):
+            app.logic_tick()
+        assert app.game.cheese_on_board == 1
+        first = app.game.rows[-1]
+        _hard_drop(app)
+        for _ in range(27):
+            app.logic_tick()
+        _undo_key(app)
+        assert not any(app.game.rows)
+        app.logic_tick()
+        assert app.game.tick_count == 60
+        assert app.game.rows[-1] == first
+        assert app.game.cheese_on_board == 1
+    finally:
+        app.ai_trainer.close()

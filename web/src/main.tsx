@@ -35,10 +35,15 @@ function listen(render: () => void) {
   let last = performance.now(),
     frame = 0
   function loop(now: number) {
-    last = Math.max(last, now - 250)
+    // Never discard time from a live Survival run after a slow frame.
+    if (!s.game.survival || s.frozen) last = Math.max(last, now - 250)
     while (now - last >= 1000 / 60) {
       s.tick()
       last += 1000 / 60
+      if (s.game.survival && s.game.over && s.review < 0) {
+        last = now
+        break
+      }
     }
     if (pending) {
       pending = false
@@ -168,8 +173,9 @@ function App() {
     turn = s.history[s.review]
   const running = turn ? s.replaying : s.auto
   const customGoal = Number.isFinite(s.game.goal) && !racePresets.includes(s.game.goal)
-  const customRace = customMode || customGoal
-  const raceLength = !Number.isFinite(s.game.goal)
+  const survival = s.game.survival
+  const customRace = !survival && (customMode || customGoal)
+  const raceLength = survival ? 'survival' : !Number.isFinite(s.game.goal)
     ? 'infinite'
     : customRace
       ? 'custom'
@@ -186,7 +192,7 @@ function App() {
       }
     } else {
       setCustomMode(false)
-      s.restart(value === 'infinite' ? Infinity : +value)
+      s.restart(value === 'survival' ? 'survival' : value === 'infinite' ? Infinity : +value)
     }
   }
   function commitCustomLines(input: HTMLInputElement) {
@@ -273,11 +279,11 @@ function App() {
           <section className="panel coach">
           <div className="mode row">
             <div>
-              <small>Cheese race</small>
+              <small>{survival ? 'Survival' : 'Cheese race'}</small>
               <h2>{turn ? 'Review' : 'Trainer'}</h2>
             </div>
             <select
-              aria-label="Race length"
+              aria-label="Game mode"
               disabled={!!turn}
               value={raceLength}
               onChange={(e) => {
@@ -292,6 +298,7 @@ function App() {
               ))}
               <option value="custom">Custom…</option>
               <option value="infinite">Infinite</option>
+              <option value="survival">Survival</option>
             </select>
           </div>
           {customRace && (
@@ -309,6 +316,27 @@ function App() {
                   if (e.key === 'Enter') e.currentTarget.blur()
                 }}
                 onBlur={(e) => commitCustomLines(e.currentTarget)}
+              />
+            </label>
+          )}
+          {survival && (
+            <label className="race-custom row">
+              <span>Cheese interval (s)</span>
+              <input
+                type="number"
+                aria-label="Cheese interval"
+                min="0.1"
+                step="0.1"
+                defaultValue={cfg.cheeseInterval}
+                disabled={!!turn}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') e.currentTarget.blur()
+                }}
+                onBlur={({ currentTarget: input }) => {
+                  if (input.validity.valid && Number.isFinite(input.valueAsNumber))
+                    s.configure({ cheeseInterval: input.valueAsNumber })
+                  else input.value = String(cfg.cheeseInterval)
+                }}
               />
             </label>
           )}
@@ -442,6 +470,11 @@ function App() {
               </button>
             </div>
           </div>
+          {s.waitingForCheese && !s.paused && (
+            <div className="survival-rule">
+              Waiting for cheese
+            </div>
+          )}
           {(s.error || s.message || library.error) && (
             <div role="status" className="status">
               {s.error || s.message || library.error}

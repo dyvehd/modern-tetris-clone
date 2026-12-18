@@ -131,7 +131,8 @@ class BoreAgent(BaseAgent):
         if any(not 0 <= row < 1 << 10 for row in obs.rows):
             raise ValueError("Expected ten-bit board rows")
         remaining = obs.goal - obs.cheese_dug
-        if not 0 <= obs.cheese_on_board <= min(obs.stack, remaining, FIELD_H):
+        # A zero refill target marks timed Survival, not a height cap.
+        if not 0 <= obs.cheese_on_board <= min(obs.stack or FIELD_H, remaining, FIELD_H):
             raise ValueError("Inconsistent cheese counters")
         moves = candidate_moves(obs)
         if not moves:

@@ -72,7 +72,7 @@ export function Board({ session: s, skin }: { session: Session; skin: Sheet }) {
     g = turn?.before ?? s.game
   const visible = turn && s.alternative && turn.best ? turn.best : turn?.played
   const hint = !turn && (s.settings.hint || s.showIdleHint) && !g.over ? s.advice : undefined
-  const manual = !turn && !s.auto && s.manualPlan.length > 0
+  const manual = !turn && (!s.auto || s.waitingForCheese) && s.manualPlan.length > 0
   const guide = manual ? s.manualPlan[0] : hint
   const feedback = s.feedback
   const saved = visible?.swap ? g.piece.piece : g.hold
@@ -138,6 +138,7 @@ export function Board({ session: s, skin }: { session: Session; skin: Sheet }) {
   }, [
     g,
     g.placed,
+    g.cheese,
     g.piece,
     g.over,
     grid,
@@ -164,8 +165,8 @@ export function Board({ session: s, skin }: { session: Session; skin: Sheet }) {
         </div>
         <div className="stats">
           <div>
-            <small>{infinite ? 'Dug' : 'Remaining'}</small>
-            {infinite ? (
+            <small>{g.survival ? 'Survived' : infinite ? 'Dug' : 'Remaining'}</small>
+            {g.survival ? <strong className="duration">{duration}</strong> : infinite ? (
               <>
                 <strong>{dug}</strong>
                 <em> / ∞</em>
@@ -186,8 +187,8 @@ export function Board({ session: s, skin }: { session: Session; skin: Sheet }) {
             <strong>{dug ? (count / dug).toFixed(2) : '—'}</strong>
           </div>
           <div>
-            <small>Time</small>
-            <strong>{duration}</strong>
+            <small>{g.survival ? 'Dug' : 'Time'}</small>
+            <strong>{g.survival ? dug : duration}</strong>
           </div>
           <div>
             <small>PPS</small>
@@ -219,6 +220,7 @@ export function Board({ session: s, skin }: { session: Session; skin: Sheet }) {
         {!turn && (g.over || s.paused) && (
           <div className="curtain">
             <b>{g.over ? (g.left <= 0 ? 'Cleared!' : 'Top out') : 'Paused'}</b>
+            {g.survival && g.over && <span>Survived {duration} · {dug} dug</span>}
             <button className="primary" onClick={() => s.press('ui', g.over ? 'restart' : 'pause')}>
               {g.over ? 'Play again' : 'Resume'}
             </button>

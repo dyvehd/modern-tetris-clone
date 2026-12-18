@@ -70,7 +70,7 @@ export async function createSearch(bytes: ArrayBuffer) {
 
   function intuition(s: Observation) {
     const count = api.intuition_choices(
-      geometry, board, s.cheese, s.left, s.hold, queue, +s.canHold, weights, choices, capacity,
+      geometry, board, s.cheese, s.survival ? -1 : s.left, s.hold, queue, +s.canHold, weights, choices, capacity,
     )
     if (count > capacity) throw Error('Too many intuition candidates')
     const values = new Float32Array(api.memory.buffer, choices, count * stride)
@@ -128,7 +128,7 @@ export async function createSearch(bytes: ArrayBuffer) {
       1,
       s.cheese,
       s.left,
-      9,
+      s.survival ? 0 : 9,
       0,
       moves,
       roots.length,
@@ -207,7 +207,7 @@ export async function createSearch(bytes: ArrayBuffer) {
       geometry,
       board,
       s.cheese,
-      s.left,
+      s.survival ? -1 : s.left,
       s.hold,
       queue,
       moves,
@@ -356,7 +356,7 @@ function nextState(state: Observation, move: Move, sourceRows: number[]): Observ
   rows.fill(0, 0, write + 1)
   // The next spawn refills the stack. Those hidden holes are not in the
   // public observation, so never invent them while extending a plan.
-  if (cheese < Math.min(left, cleared ? 3 : 9) || !queue.length) return null
+  if ((!state.survival && cheese < Math.min(left, cleared ? 3 : 9)) || !queue.length) return null
   const active = queue.shift()!
   if (!fits(rows, spawn(active))) return null
   return {
@@ -367,6 +367,7 @@ function nextState(state: Observation, move: Move, sourceRows: number[]): Observ
     holdUsed: false,
     queue,
     cheese,
+    survival: state.survival,
     left,
     placed: state.placed + 1,
   }
