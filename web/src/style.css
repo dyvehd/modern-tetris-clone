@@ -888,4 +888,15 @@ a {
   .speed {
     font-size: 15px;
   }
+  .retry-summary,
+  .race-custom,
+  .idle-delay {
+    font: 700 15px/1.1 var(--display);
+    letter-spacing: 0.025em;
+  }
+  .retry-menu label {
+    font: 700 17px/1.1 var(--display);
+    letter-spacing: 0.025em;
+    padding-block: 5px;
+  }
 }
